@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -7,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +87,47 @@ class ReactionPendingQueueTest(unittest.TestCase):
                 json.loads(pending.read_text())["robot_face"],
                 ["1000.000001"],
             )
+
+    def test_slow_adapter_is_reported_as_transient_and_leaves_state_unchanged(self) -> None:
+        spec = importlib.util.spec_from_file_location("reactions_checker_under_test", CHECKER)
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        with tempfile.TemporaryDirectory(prefix="sidequestor-reactions-") as raw:
+            workspace = Path(raw)
+            state = workspace / "state"
+            pending = state / "triage" / "pending_reactions.json"
+            pending.parent.mkdir(parents=True)
+            original_pending = json.dumps({"robot_face": ["1000.000002"]})
+            pending.write_text(original_pending)
+            replied = state / "claude_intensifies_replied.json"
+            original_replied = json.dumps({"replied_timestamps": ["1000.000003"]})
+            replied.write_text(original_replied)
+            adapter = workspace / "slow-reaction-search.py"
+            adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import time\n"
+                "time.sleep(60)\n"
+                "print('{\"results\": \"\"}')\n"
+            )
+            adapter.chmod(0o755)
+            before = {p.relative_to(state): p.read_bytes() for p in state.rglob("*") if p.is_file()}
+
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with mock.patch.object(checker, "SEARCH_TIMEOUT_SECONDS", 0.5), mock.patch.object(
+                sys, "argv",
+                [str(CHECKER), str(adapter), "1970-01-01", str(workspace), str(pending)],
+            ):
+                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout):
+                    code = checker.main()
+
+            self.assertEqual(code, 4)
+            self.assertIn("REACTIONS_TRANSIENT_ERROR", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
+            self.assertIn("REACTIONS_TRANSIENT_ERROR=1", stdout.getvalue())
+            after = {p.relative_to(state): p.read_bytes() for p in state.rglob("*") if p.is_file()}
+            self.assertEqual(after, before)
+            self.assertEqual(pending.read_text(), original_pending)
+            self.assertEqual(replied.read_text(), original_replied)
 
 
 if __name__ == "__main__":
