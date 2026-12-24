@@ -412,6 +412,21 @@ class NewQuestSlackIdTest(unittest.TestCase):
         self.assertIn("user_id", result.stderr + result.stdout)
         self.assertEqual(self._quest_dirs(), [])
 
+    def test_new_thread_quest_inherits_retirement_and_follows_workspace_changes(self) -> None:
+        result = self._create([{
+            "type": "slack_thread", "channel_id": "C0123456789",
+            "thread_ts": "100.000000", "reason": "long-running partner monitoring",
+        }])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quest, = self._quest_dirs()
+        meta = json.loads((quest / "meta.json").read_text())
+        self.assertNotIn("retire_slack_threads_after_days", meta)
+        watch, = json.loads((quest / "watch.json").read_text())["watches"]
+        now = housekeep._thread_activity_epoch(watch) + 15 * 86400
+        for default, expired in [(14, True), (30, False)]:
+            days = housekeep.resolve_retire_days(meta, default)
+            self.assertEqual(housekeep.retire_thread(watch, now - days * 86400), expired)
+
     def test_quest_creation_still_accepts_well_formed_ids(self) -> None:
         result = self._create([{
             "type": "slack_dm",

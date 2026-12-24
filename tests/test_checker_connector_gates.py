@@ -137,6 +137,96 @@ class ConnectorGateTest(unittest.TestCase):
         self.assertEqual([row["status"] for row in rows], ["skip"])
         self.assertEqual(len(tick.calls), 1)
 
+    def test_legacy_opt_out_cannot_block_other_methods_on_thread_throttle(self):
+        tick = FakeTick(self.root, {"slack_thread", "slack_channel"}, [
+            {"outcome": "ratelimited", "reason": "slack ratelimited"},
+            {"outcome": "clean", "count": 0, "complete": True, "advance_to": "900"},
+        ])
+        tick.env = {"SIDEQUESTOR_SLACK_RATE_COORDINATION": "0"}
+        self.quest(tick, [
+            {"watch_id": "watch-a1", "type": "slack_thread"},
+            {"watch_id": "watch-b2", "type": "slack_thread"},
+            {"watch_id": "watch-c3", "type": "slack_channel"},
+        ])
+        rows = self.tick.check_quest(tick, "quest-test")
+        self.assertEqual([(row["watch_id"], row["status"]) for row in rows],
+                         [("watch-a1", "skip"), ("watch-c3", "ok")])
+        self.assertNotIn("advance_to", rows[0])
+
+    def test_slack_watches_run_stalest_watermark_first(self):
+        # The tail watch has the oldest watermark, so it is checked before the ratelimit
+        # that would otherwise stop the quest's Slack calls ahead of it.
+        tick = FakeTick(
+            self.root,
+            {"slack_thread", "slack_channel"},
+            [
+                {"outcome": "clean", "count": 0, "complete": True, "advance_to": "500"},
+                {"outcome": "ratelimited", "complete": False, "reason": "HTTP 429"},
+            ],
+        )
+        self.quest(tick, [
+            {"watch_id": "watch-a1", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "1", "last_checked_ts": "300.1"},
+            {"watch_id": "watch-b2", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "2", "last_checked_ts": "200.5"},
+            {"watch_id": "watch-c3", "type": "slack_channel", "channel_id": "C2",
+             "last_checked_ts": "100.9"},
+        ])
+
+        rows = self.tick.check_quest(tick, "quest-test")
+
+        self.assertEqual([(row["watch_id"], row["status"]) for row in rows],
+                         [("watch-c3", "ok"), ("watch-b2", "skip")])
+        self.assertEqual(len(tick.calls), 2)
+
+    def test_slack_watermark_ties_keep_array_order(self):
+        tick = FakeTick(
+            self.root,
+            {"slack_thread", "schedule"},
+            [
+                {"outcome": "clean", "count": 0, "complete": True, "advance_to": "900"},
+                {"outcome": "clean", "count": 0, "complete": True, "advance_to": "500"},
+                {"outcome": "clean", "count": 0, "complete": True, "advance_to": "500"},
+                {"outcome": "clean", "count": 0, "complete": True, "advance_to": "500"},
+            ],
+        )
+        self.quest(tick, [
+            {"watch_id": "watch-a1", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "1", "last_checked_ts": "100"},
+            {"watch_id": "watch-b2", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "2", "last_checked_ts": "100"},
+            {"watch_id": "watch-c3", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "3", "last_checked_ts": "not-a-ts"},
+            {"watch_id": "watch-d4", "type": "schedule", "cron": "0 0 1 1 *", "tz": "UTC"},
+        ])
+
+        rows = self.tick.check_quest(tick, "quest-test")
+
+        self.assertEqual([row["watch_id"] for row in rows if "watch_id" in row],
+                         ["watch-d4", "watch-c3", "watch-a1", "watch-b2"])
+
+    def test_non_finite_slack_watermarks_sort_as_unreadable(self):
+        # float("nan") parses, but NaN compares false both ways and would let an older
+        # watch stay behind a newer one that ratelimits every tick.
+        tick = FakeTick(
+            self.root,
+            {"slack_thread"},
+            [{"outcome": "clean", "count": 0, "complete": True, "advance_to": "900"}] * 3,
+        )
+        self.quest(tick, [
+            {"watch_id": "watch-a1", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "1", "last_checked_ts": "300"},
+            {"watch_id": "watch-b2", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "2", "last_checked_ts": "nan"},
+            {"watch_id": "watch-c3", "type": "slack_thread", "channel_id": "C1",
+             "thread_ts": "3", "last_checked_ts": "100"},
+        ])
+
+        rows = self.tick.check_quest(tick, "quest-test")
+
+        self.assertEqual([row["watch_id"] for row in rows if "watch_id" in row],
+                         ["watch-b2", "watch-c3", "watch-a1"])
+
     def test_tick_helpers_use_configured_package_interpreter(self):
         fake = type("Tick", (), {"env": {"SIDEQUESTOR_PYTHON": "/test/venv/bin/python"}})()
         self.assertEqual(

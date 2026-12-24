@@ -85,7 +85,7 @@ to `misconfig` with a reason that names the fix.
    assert it goes strictly up. A checker that cannot advance is a livelock that looks healthy.
 
 **Pre-dispatch filters.** If the type can wake the worker on things nobody cares about, accept
-filter fields (`filter_user_ids`, `filter_keywords` on the Slack types) and evaluate them
+filter fields (`filter_user_ids`, `filter_keywords` on Slack conversation watches) and evaluate them
 *inside the checker*. A rejection there is free; a rejection after dispatch costs a model
 round-trip. Note in the docstring that extra watch fields are passed through unvalidated, so a
 misspelled filter key is silently ignored.
@@ -221,8 +221,7 @@ the maintained tables in `README.md`, `ARCHITECTURE.md`, `yaas-ops/SKILL.md`, or
 
 ## 6. Review it adversarially before trusting it
 
-A checker is ~200 lines that runs unattended every 60 seconds against money and other people's
-attention. Get a second model to review it (`codex exec` works well headless) and point the
+A checker runs unattended during triage and can trigger paid work or interrupt people. Get a second model to review it (`codex exec` works well headless) and point the
 review at the two failure modes explicitly rather than asking for general feedback — ask
 whether any path can advance a watermark past unseen activity, whether transients can be
 misread as clean or permanent conditions as retryable, and whether any field can escape into

@@ -42,6 +42,7 @@ Env passed through to dispatch-agent.sh: YAAS_AGENT, YAAS_CLAUDE_*, YAAS_CODEX_*
 REPO_ROOT.
 """
 
+import fcntl
 import json
 import os
 import signal
@@ -140,11 +141,34 @@ def kill_agent_tree(pid, sig=signal.SIGTERM):
         kill_tree(pid, sig)
 
 
+def publish_group(lifecycle, group):
+    """Publish independent heartbeats and a compatible worst-heartbeat summary."""
+    root = WORKER_STATE_FILE.parent
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / "worker-current.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            old = json.loads(WORKER_STATE_FILE.read_text())
+        except (ValueError, OSError):
+            old = {}
+        members = old.get("members", {}) if old.get("group") == group else {}
+        members[lifecycle["run_ref"]] = lifecycle.copy()
+        write_json_atomic(root / "worker-runs" / (lifecycle["run_ref"] + ".json"), lifecycle)
+        active = [r for r in members.values() if r["state"] == "running"]
+        primary = min(active, key=lambda r: r["heartbeat_at"]) if active else lifecycle
+        summary = dict(primary, group=group, members=members,
+                       targets=[r["targets"][0] for r in (active or members.values())])
+        write_json_atomic(WORKER_STATE_FILE, summary)
+
+
 def run(prompt, label, timeout=DEFAULT_TIMEOUT, log_dir=None, header=None):
     log_dir = Path(log_dir or REPO_ROOT / "logs")
     log_dir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     slug = slugify(label)
+    group = os.environ.get("SQ_GROUP_ID")
+    if group:
+        slug += "-" + str(os.getpid())
     human = log_dir / f"worker-{stamp}-{slug}.log"
     ndjson = log_dir / f"worker-{stamp}-{slug}.ndjson"
 
@@ -188,7 +212,10 @@ def run(prompt, label, timeout=DEFAULT_TIMEOUT, log_dir=None, header=None):
         "run_ref": f"{stamp}-{slug}",
         "state": "running",
         "targets": [label],
+        # The effective worker: tick.py hands each dispatch its own env copy, so a quest's
+        # meta.json `worker` override (or its readiness fallback) is what is recorded here.
         "agent": os.environ.get("YAAS_AGENT", "codex"),
+        "model": os.environ.get(f"YAAS_{os.environ.get('YAAS_AGENT', 'codex').upper()}_MODEL", ""),
         "supervisor_pid": os.getpid(),
         "started_at": started_at,
         "heartbeat_at": started_at,
@@ -204,7 +231,10 @@ def run(prompt, label, timeout=DEFAULT_TIMEOUT, log_dir=None, header=None):
     def publish_lifecycle(**changes):
         with lifecycle_lock:
             lifecycle.update(changes)
-            write_json_atomic(WORKER_STATE_FILE, lifecycle)
+            if group:
+                publish_group(lifecycle, group)
+            else:
+                write_json_atomic(WORKER_STATE_FILE, lifecycle)
 
     # This record, not the transcript format, is the dashboard's lifecycle truth.
     publish_lifecycle()

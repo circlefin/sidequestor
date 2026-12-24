@@ -4,16 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sidequestor"
-version = "0.1.51"
+version = "0.4.0"
 description = "Sidequestor workspace and triage command shell"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["truststore>=0.10,<1", "Telethon>=1.44,<2"]
 
 [project.optional-dependencies]
-telegram = ["Telethon>=1.44,<2"]
+# Older uv and pipx upgrade receipts still request this extra.
+telegram = []
 
 [project.scripts]
 sidequestor = "sidequestor.cli:main"

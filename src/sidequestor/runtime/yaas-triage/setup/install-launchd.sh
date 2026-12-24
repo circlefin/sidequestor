@@ -18,7 +18,7 @@
 # install-launchd.sh — install the yaas triage launchd agent
 #
 # Installs ~/Library/LaunchAgents/com.yaas.triage.plist pointing at the checked-out
-# repo's triage loop (tick.py). After install, it runs every ~60 seconds until uninstalled.
+# repo's triage loop (tick.py). Regular starts default to at least 20 seconds apart.
 #
 # Usage:
 #   ./install-launchd.sh            # install

@@ -90,7 +90,21 @@ PY
 )"
 [ -n "$INTERVAL" ] || INTERVAL=300
 
+UPDATE_PID=""
+APP_PID=""
 while true; do
+  # Release check, backgrounded so a slow network can never delay the monitor below. At
+  # most one runs at a time however short the interval; it rate-limits itself to once a day.
+  if [ -z "$UPDATE_PID" ] || ! kill -0 "$UPDATE_PID" 2>/dev/null; then
+    "$PYTHON_BIN" -m sidequestor.update_check --notify >/dev/null 2>&1 &
+    UPDATE_PID=$!
+  fi
+  # Rebuild the dashboard Mac app, if one is installed, when the theme logo changed.
+  # Backgrounded and single-flight like the release check; it always exits 0.
+  if [ -z "$APP_PID" ] || ! kill -0 "$APP_PID" 2>/dev/null; then
+    "$PYTHON_BIN" -m sidequestor.dashboard_app --refresh "$WORKSPACE_ROOT" >/dev/null 2>&1 &
+    APP_PID=$!
+  fi
   # Non-zero just means "something is unhealthy" — that is the normal reporting path,
   # not a failure of this loop, so never let it exit.
   "$PYTHON_BIN" "$SCRIPT_DIR/health-monitor.py" --notify >/dev/null 2>&1 || true

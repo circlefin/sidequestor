@@ -63,28 +63,33 @@ def main():
         gws, "gmail", "+send", f"--to={args.to}", f"--subject={args.subject}",
         f"--body={body}", f"--from={sender_address}",
     ]
-    try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=60)
-    except FileNotFoundError as exc:
-        print(f"ERROR: gws executable not found: {exc.filename}", file=sys.stderr)
-        raise SystemExit(1)
-    except OSError as exc:
-        print(f"ERROR: could not run gws: {exc}", file=sys.stderr)
-        raise SystemExit(1)
-    except subprocess.TimeoutExpired:
-        print(
-            "ERROR: gws send timed out; delivery outcome may be unknown, do not retry blindly",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
+    from action_guard import writing
+    with writing(gmail_policy.REPO_ROOT, ["gmail", args.to.lower()], command[1:], args.approval_id) as finish:
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+        except FileNotFoundError as exc:
+            finish("rejected")
+            print(f"ERROR: gws executable not found: {exc.filename}", file=sys.stderr)
+            raise SystemExit(1)
+        except OSError as exc:
+            finish("rejected")
+            print(f"ERROR: could not run gws: {exc}", file=sys.stderr)
+            raise SystemExit(1)
+        except subprocess.TimeoutExpired:
+            print(
+                "ERROR: gws send timed out; delivery outcome may be unknown, do not retry blindly",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
 
-    if result.returncode != 0:
-        if result.stdout.strip():
-            print(result.stdout.strip(), file=sys.stderr)
-        if result.stderr.strip():
-            print(result.stderr.strip(), file=sys.stderr)
-        raise SystemExit(result.returncode)
+        if result.returncode != 0:
+            if result.stdout.strip():
+                print(result.stdout.strip(), file=sys.stderr)
+            if result.stderr.strip():
+                print(result.stderr.strip(), file=sys.stderr)
+            raise SystemExit(result.returncode)
 
+        finish()
     print(result.stdout.strip())
 
 

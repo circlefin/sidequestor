@@ -308,7 +308,14 @@ def main():
             "message_id": args.message_id, "cc": _mailboxes(args.cc),
             "remove": _mailboxes(args.remove), "attachments": attachments, "html": args.html,
         }
-        if args.approval_spec or args.approval_id:
+        if args.send and not args.approval_id:
+            # Refuse missing/foreign/draft-only quest authorization before any
+            # metadata read. Then resolve the actual audience before sending.
+            reason = gmail_policy.send_policy_reason(args.quest_id, '', target, reply_body)
+            if reason:
+                print(f"ERROR: send denied: {reason}", file=sys.stderr)
+                raise SystemExit(1)
+        if args.approval_spec or args.approval_id or args.send:
             target["recipients"], resolved_sender = _reviewed_recipients(
                 args.message_id, args.reply_all, args.cc, args.remove)
             if resolved_sender:
@@ -358,7 +365,16 @@ def main():
         command.append("--draft")
 
     timeout = 300 if args.attach else 60
-    print(_sent_id(_run_gws(command, timeout=timeout, operation="reply")))
+    from action_guard import writing
+    with writing(gmail_policy.REPO_ROOT, ["gmail", args.message_id], command, args.approval_id) as finish:
+        try:
+            sent = _sent_id(_run_gws(command, timeout=timeout, operation="reply"))
+        except GwsFailure as exc:
+            if isinstance(exc.__cause__, (FileNotFoundError, PermissionError)):
+                finish("rejected")
+            raise
+        finish()
+        print(sent)
 
 
 if __name__ == "__main__":

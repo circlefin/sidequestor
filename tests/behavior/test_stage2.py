@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import fcntl
 import os
 import subprocess
@@ -114,7 +115,7 @@ class Stage2BehaviorTest(unittest.TestCase):
         self.assertTrue(approval.startswith("appr-"))
         self.assertTrue((quest / "timeline.ndjson").exists())
 
-    def test_watch_retire_refuses_an_active_dispatch(self) -> None:
+    def test_watch_retire_during_a_tick_is_queued_for_the_next_tick(self) -> None:
         quest = self._quest("quest-active-dispatch")
         watch = json.dumps({
             "type": "schedule",
@@ -127,12 +128,53 @@ class Stage2BehaviorTest(unittest.TestCase):
         tick_lock.parent.mkdir(parents=True, exist_ok=True)
         with open(tick_lock, "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.invoke(
-                "watch", "retire", "quest-active-dispatch", watch_id, "not now", check=False,
+            queued = self.invoke("watch", "retire", "quest-active-dispatch", watch_id, "not now")
+            again = self.invoke("watch", "retire", "quest-active-dispatch", watch_id, "not now")
+            unknown = self.invoke(
+                "watch", "retire", "quest-active-dispatch", "watch-nope", "x", check=False,
             )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("active_dispatch", result.stderr)
-        self.assertEqual(len(json.loads((quest / "watch.json").read_text())["watches"]), 1)
+            # The tick holds the lock while it applies the queue.
+            self.invoke("watch", "apply-queued", "quest-active-dispatch")
+        self.assertTrue(json.loads(queued.stdout)["queued"])
+        self.assertTrue(json.loads(again.stdout)["queued"])
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("unknown_watch_id", unknown.stderr)
+        self.assertEqual(json.loads((quest / "watch.json").read_text())["watches"], [])
+        self.assertFalse((quest / "watch-retire-queue.json").exists())
+        events = [json.loads(l) for l in (quest / "timeline.ndjson").read_text().splitlines()]
+        retired = [e for e in events if e.get("event") == "watch_retired"]
+        self.assertEqual([e["watch_id"] for e in retired], [watch_id])
+        self.assertEqual(retired[0]["reason"], "not now")
+
+    def test_queued_retire_is_kept_when_it_cannot_apply_yet(self) -> None:
+        quest = self._quest("quest-queue-retry")
+        watch = json.dumps({"type": "schedule", "cron": "* * * * *", "tz": "UTC",
+                            "reason": "Stage 2 queue retry test"})
+        watch_id = self.invoke("watch", "quest-queue-retry", watch).stdout.strip()
+        good = (quest / "watch.json").read_text()
+        tick_lock = self.workspace / "logs" / "triage.lock"
+        with open(tick_lock, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.invoke("watch", "retire", "quest-queue-retry", watch_id, "later")
+            (quest / "watch.json").write_text("{broken")
+            failed = self.invoke("watch", "apply-queued", "quest-queue-retry", check=False)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertTrue((quest / "watch-retire-queue.json").exists())
+            (quest / "watch.json").write_text(good)
+            self.invoke("watch", "apply-queued", "quest-queue-retry")
+        self.assertEqual(json.loads((quest / "watch.json").read_text())["watches"], [])
+        self.assertFalse((quest / "watch-retire-queue.json").exists())
+
+        # Only active quests are applied by the tick, so others are not queued.
+        done = self.workspace / "state" / "quests" / "completed" / "quest-done"
+        done.mkdir(parents=True)
+        (done / "watch.json").write_text(json.dumps({"watches": [{"watch_id": "watch-d", "type": "schedule"}]}))
+        with open(tick_lock, "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            refused = self.invoke("watch", "retire", "quest-done", "watch-d", "x", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("active_dispatch", refused.stderr)
+        self.assertFalse((done / "watch-retire-queue.json").exists())
 
     def test_watch_retire_survives_a_corrupt_timeline_line(self) -> None:
         """A malformed NDJSON line must not hide the watch_retired event from a replay."""
@@ -253,8 +295,14 @@ class Stage2BehaviorTest(unittest.TestCase):
         self.assertEqual(len(plists), 2)
         self.assertFalse(any("heartbeat" in path.name for path in plists))
 
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        except PermissionError:
+            self.skipTest("sandbox does not permit localhost socket binding")
         process = subprocess.Popen(
-            [str(YAAS), "--workspace", str(self.workspace), "dashboard", "serve", "0"],
+            [str(YAAS), "--workspace", str(self.workspace), "dashboard", "serve", str(port)],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

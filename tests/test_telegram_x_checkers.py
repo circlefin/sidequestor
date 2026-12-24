@@ -317,8 +317,6 @@ class SurfaceCredentialClassificationTest(unittest.TestCase):
             self.assertEqual(self.AUTH, call(module))
 
     def test_telegram_surface_separates_locked_keychain_from_bad_credentials(self):
-        if importlib.util.find_spec("telethon") is None:
-            self.skipTest("Telethon optional extra is not installed")
         params = json.dumps({"peer": "@chat", "after_ts": 1, "before_ts": 2})
         self._assert_split(
             load("telegram_call_classify_test", SURFACES / "telegram-call.py"),
@@ -331,8 +329,6 @@ class SurfaceCredentialClassificationTest(unittest.TestCase):
             "get_access_token", lambda module: module.main(argv))
 
 
-@unittest.skipUnless(importlib.util.find_spec("telethon"),
-                     "Telethon optional extra is not installed")
 class TelegramPeerCacheTest(unittest.TestCase):
     """A numeric peer has no username, so resolving it means enumerating every dialog.
     Paying that per watch per tick is the shape most likely to earn a FloodWait."""

@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+import read_pacing
 import result
 
 
@@ -33,6 +34,7 @@ def _python():
 
 
 def _call(params):
+    read_pacing.before_read("TELEGRAM", Transient)
     try:
         proc = subprocess.run(
             [_python(), SURFACE, json.dumps(params, separators=(",", ":"))],

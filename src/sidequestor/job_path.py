@@ -23,9 +23,9 @@ AGENT_BINARIES = {"claude": "claude", "codex": "codex", "cursor": "cursor-agent"
 LOGIN_SHELL_TIMEOUT_SECONDS = 5.0
 
 
-def _dispatch_dirs() -> list[str]:
-    """Directories dispatch-agent.sh prepends before launching a worker."""
-    return ["/opt/homebrew/bin", str(Path.home() / ".local" / "bin")]
+def _dispatch_dirs(home: str | None = None) -> list[str]:
+    """Fallbacks appended by dispatch-agent.sh when absent from the service PATH."""
+    return [str((Path(home) if home else Path.home()) / ".local" / "bin"), "/opt/homebrew/bin"]
 
 
 def _components(value: str | None) -> list[str]:
@@ -64,9 +64,13 @@ def agent_binary_name(agent: str) -> str:
     return AGENT_BINARIES.get(agent, agent)
 
 
+def dispatch_path(path: str, home: str | None = None) -> str:
+    """Preserve configured precedence, including explicit Homebrew-first installs."""
+    return merge_path(_components(path), _dispatch_dirs(home))
+
+
 def find_agent(agent: str, path: str) -> str | None:
-    """Resolve the agent the way the dispatcher will, including its prepended dirs."""
-    return shutil.which(agent_binary_name(agent), path=merge_path(_dispatch_dirs(), _components(path)))
+    return shutil.which(agent_binary_name(agent), path=dispatch_path(path))
 
 
 def login_shell_path(timeout: float = LOGIN_SHELL_TIMEOUT_SECONDS) -> list[str]:
