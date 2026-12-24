@@ -17,7 +17,7 @@ For an explicit request in an interactive session, use `interactive: true` witho
 sq slack-file send '{"interactive":true,"channel_id":"D...","file":"/absolute/path/screenshot.png","filename":"screenshot.png","initial_comment":"Step 1: Hub sign-in"}'
 ```
 
-For quest work, supply the active `quest_id` instead. The quest needs `allow_send: true` or an exact claimed approval for this file, comment, and destination. The helper checks dispatch scope, stale threads, and file bytes, then logs a successful upload to the quest timeline.
+For quest work, supply the active `quest_id` instead. The quest needs `allow_send: true` or an exact claimed approval for this file, comment, and destination. The helper checks dispatch scope and file bytes, then logs a successful upload to the quest timeline.
 
 ```bash
 sq slack-file send '{"quest_id":"quest-...","channel_id":"C...","file":"/absolute/path/image.png","initial_comment":"Here is the image","thread_ts":"<parent timestamp>"}'
@@ -25,7 +25,7 @@ sq slack-file send '{"quest_id":"quest-...","channel_id":"C...","file":"/absolut
 
 When review is required, run `sq slack-file approval-spec '<same send JSON>'`, merge the returned `action_type`, `target`, and `message_text` into `sq approval write`, and use the resulting approval ID only after it is claimed. For reviewed uploads, keep the file bytes, name, title, comment, and destination identical to the approved spec. A Slack file has no draft state.
 
-On success, `send` returns a `file_id`, `response_ts`, and `permalink`. Exit 3 means Slack may already have posted the file: inspect the conversation before retrying. Exit 4 means nothing posted and retry is safe. An interactive upload to a stale thread or in force-draft mode is denied without posting.
+On success, `send` returns a `file_id`, `response_ts`, and `permalink`. Exit 3 means Slack may already have posted the file: inspect the conversation before retrying. Exit 4 means nothing posted and retry is safe. An interactive upload in force-draft mode is denied without posting.
 
 ## Download
 

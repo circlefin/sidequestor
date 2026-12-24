@@ -381,17 +381,18 @@ class SendPolicyTest(TransportTestCase):
         return item
 
     def _run(self, command: str, payload: dict, *, target: str | None = "q1",
-             approvals: list | None = None, stale: str | None = None,
+             approvals: list | None = None, force_draft: bool = False,
              upload_result=None, upload_error=None, queue=None):
         upload = MagicMock(return_value=upload_result or {
             "file_id": "F1", "response_ts": "9.000001", "permalink": "https://x/F1"})
         if upload_error is not None:
             upload.side_effect = upload_error
         env = {} if target is None else {"SIDEQUESTOR_DISPATCH_TARGET": target}
+        if force_draft:
+            env["YAAS_FORCE_DRAFT"] = "1"
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(self.mod, "REPO_ROOT", self.root), \
              patch.object(self.mod.slack_files, "upload", upload), \
-             patch.object(self.mod, "_stale_reason", return_value=stale), \
              patch.object(self.mod, "_queue_for_review",
                           queue or MagicMock(return_value="appr-held")), \
              patch.object(self.mod.approval_store, "read_queue",
@@ -478,8 +479,21 @@ class SendPolicyTest(TransportTestCase):
     def test_reactions_dispatch_may_upload_without_a_quest(self) -> None:
         payload = self._payload()
         del payload["quest_id"]
-        code, _, error, upload = self._run("send", payload, target="reactions")
+        code, output, error, upload = self._run("send", payload, target="reactions")
         self.assertEqual(code, 0, error)
+        upload.assert_called_once()
+        self.assertTrue(json.loads(output)["logged"])
+        event = json.loads((self.root / "state/quests/active/quest-inbox/timeline.ndjson").read_text())
+        self.assertEqual(event["permalink"], "https://x/F1")
+
+    def test_reaction_file_audit_failure_preserves_successful_upload_result(self) -> None:
+        payload = self._payload()
+        del payload["quest_id"]
+        with patch("inbox.log_inbox", side_effect=OSError("disk unavailable")):
+            code, output, error, upload = self._run("send", payload, target="reactions")
+        self.assertEqual(code, 0, error)
+        self.assertFalse(json.loads(output)["logged"])
+        self.assertIn("do not repeat", error)
         upload.assert_called_once()
 
     def test_explicit_interactive_upload_needs_no_quest(self) -> None:
@@ -508,14 +522,14 @@ class SendPolicyTest(TransportTestCase):
             self.assertEqual(code, 1)
             upload.assert_not_called()
 
-    def test_interactive_stale_thread_is_denied_without_review_queue(self) -> None:
+    def test_interactive_force_draft_is_denied_without_review_queue(self) -> None:
         payload = self._payload(interactive=True, thread_ts="1.000001")
         del payload["quest_id"]
         queue = MagicMock()
         code, _, error, upload = self._run("send", payload, target=None,
-                                           stale="thread is stale", queue=queue)
+                                           force_draft=True, queue=queue)
         self.assertEqual(code, 1)
-        self.assertIn("thread is stale", error)
+        self.assertIn("force-draft mode", error)
         upload.assert_not_called()
         queue.assert_not_called()
 
@@ -525,10 +539,18 @@ class SendPolicyTest(TransportTestCase):
         self.assertEqual(code, 1)
         upload.assert_not_called()
 
-    def test_stale_thread_is_held_for_review_not_uploaded(self) -> None:
+    def test_thread_upload_without_reading_slack(self) -> None:
+        self._quest(allow_send=True)
+        with patch.object(self.mod.subprocess, "run") as run:
+            code, _, error, upload = self._run("send", self._payload(thread_ts="1.000001"))
+        self.assertEqual(code, 0, error)
+        upload.assert_called_once()
+        run.assert_not_called()
+
+    def test_force_draft_thread_is_held_for_review_not_uploaded(self) -> None:
         self._quest(allow_send=True)
         code, output, _, upload = self._run("send", self._payload(thread_ts="1.000001"),
-                                            stale="thread is stale")
+                                            force_draft=True)
         self.assertEqual(code, 0)
         upload.assert_not_called()
         self.assertTrue(json.loads(output)["held"])
@@ -550,7 +572,7 @@ class SendPolicyTest(TransportTestCase):
     def test_a_hold_that_cannot_be_queued_fails_without_uploading(self) -> None:
         self._quest(allow_send=True)
         code, output, error, upload = self._run(
-            "send", self._payload(thread_ts="1.000001"), stale="thread is stale",
+            "send", self._payload(thread_ts="1.000001"), force_draft=True,
             queue=MagicMock(side_effect=self.mod.Denied("helper exited 2")))
         self.assertEqual(code, 2)
         self.assertEqual(output, "")

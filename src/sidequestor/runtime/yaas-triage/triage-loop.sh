@@ -80,7 +80,7 @@ if [ -z "${SIDEQUESTOR_TRIAGE_INTERVAL:-}" ] && [ -z "${YAAS_TRIAGE_INTERVAL:-}"
   fi
 fi
 
-INTERVAL="${SIDEQUESTOR_TRIAGE_INTERVAL:-${YAAS_TRIAGE_INTERVAL:-60}}"
+INTERVAL="${SIDEQUESTOR_TRIAGE_INTERVAL:-${YAAS_TRIAGE_INTERVAL:-20}}"
 INTERVAL="$("$PYTHON_BIN" - "$INTERVAL" <<'PY'
 import math
 import sys
@@ -88,13 +88,13 @@ import sys
 try:
     value = float(sys.argv[1])
 except (TypeError, ValueError):
-    value = 60.0
+    value = 20.0
 if not math.isfinite(value) or value <= 0:
-    value = 60.0
+    value = 20.0
 print(value)
 PY
 )"
-[ -n "$INTERVAL" ] || INTERVAL=60
+[ -n "$INTERVAL" ] || INTERVAL=20
 
 # `|| true` is required — a worker failure legitimately makes tick.py exit non-zero
 # and this loop must not die on it. But discarding the code outright lets a crash loop
@@ -107,12 +107,12 @@ mkdir -p "$(dirname "$FAILFILE")" 2>/dev/null || true
 while true; do
   # The loop drives tick.py (the Python orchestrator). The port is complete and validated;
   # the original shell orchestrator has been retired to archive/.
-  if "$PYTHON_BIN" "$SCRIPT_DIR/tick.py"; then
+  if "$PYTHON_BIN" "$SCRIPT_DIR/tick.py" --loop-once "$INTERVAL"; then
     echo 0 > "$FAILFILE" 2>/dev/null || true
   else
     _prev=$(cat "$FAILFILE" 2>/dev/null || echo 0)
     case "$_prev" in ''|*[!0-9]*) _prev=0 ;; esac
     echo $((_prev + 1)) > "$FAILFILE" 2>/dev/null || true
+    "$PYTHON_BIN" "$SCRIPT_DIR/tick.py" --pace "$INTERVAL" || sleep "$INTERVAL"
   fi
-  sleep "$INTERVAL"
 done

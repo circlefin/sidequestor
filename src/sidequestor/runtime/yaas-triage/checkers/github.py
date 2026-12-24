@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from datetime import datetime, timezone
 
+import read_pacing
 import result
 
 
@@ -66,6 +67,7 @@ def gh_search(kind, repo, extra, limit, json_fields, env, tokenise, timeout=30,
         cmd.append(f"updated:>={since_iso}")
     if extra:
         cmd = cmd[:3] + tokenise(extra) + cmd[3:]
+    read_pacing.before_read("GITHUB", Transient)
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     if r.returncode != 0 or not r.stdout.strip():
         err = (r.stderr or "").strip()

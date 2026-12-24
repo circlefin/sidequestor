@@ -175,6 +175,11 @@ class RuntimeConfigTest(unittest.TestCase):
             }, clear=False):
                 workspace = init_workspace(Path(raw) / "workspace")
             with patch("sidequestor.cli.run_native", return_value=0) as run:
+                self.assertEqual(_cmd_loop(workspace, []), 0)
+                self.assertEqual(run.call_args.kwargs["extra_env"], {"YAAS_TRIAGE_INTERVAL": "20.0"})
+                workspace.env_file.write_text("SIDEQUESTOR_TRIAGE_INTERVAL=35\n")
+                self.assertEqual(_cmd_loop(workspace, []), 0)
+                self.assertEqual(run.call_args.kwargs["extra_env"], {"YAAS_TRIAGE_INTERVAL": "35.0"})
                 self.assertEqual(_cmd_loop(workspace, ["--interval", "7"]), 0)
             self.assertEqual(run.call_args.kwargs["extra_env"], {"YAAS_TRIAGE_INTERVAL": "7.0"})
             with self.assertRaises(SystemExit):
@@ -366,7 +371,7 @@ class RuntimeConfigTest(unittest.TestCase):
         finally:
             sys.path.pop(0)
 
-    def test_dashboard_build_info_honors_launch_environment(self) -> None:
+    def test_dashboard_build_info_uses_launch_environment_when_package_unavailable(self) -> None:
         environment = {
             "YAAS_WORKSPACE": tempfile.gettempdir(),
             "YAAS_RUNTIME_ROOT": str(RUNTIME_ROOT),
@@ -384,9 +389,10 @@ class RuntimeConfigTest(unittest.TestCase):
                 )
                 module = importlib.util.module_from_spec(spec)
                 assert spec.loader is not None
-                with patch.object(sys, "argv", ["dashboard-server.py"]):
+                with patch.object(sys, "argv", ["dashboard-server.py"]), \
+                        patch("sidequestor.build_info.build_info", side_effect=ImportError("standalone runtime")):
                     spec.loader.exec_module(module)
-                build = module.build_build_info()
+                    build = module.build_build_info()
             finally:
                 sys.path.pop(0)
         self.assertEqual(build["version"], "0.1.5")

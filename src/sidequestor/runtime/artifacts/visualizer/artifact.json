@@ -1,0 +1,7 @@
+{
+  "api_version": 1,
+  "title": "Quest replay",
+  "description": "Watches, resources and recorded activity through time. The default artifact for every quest.",
+  "scopes": ["visualization"],
+  "entry": "index.html"
+}

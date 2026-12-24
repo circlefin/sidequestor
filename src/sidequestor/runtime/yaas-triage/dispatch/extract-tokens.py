@@ -36,6 +36,9 @@ from datetime import datetime, timezone
 
 def main():
     ndjson_path, exit_code, wall, targets, run_log, tri_log, human_log = sys.argv[1:8]
+    # Optional: the agent and model that actually ran (per-quest worker overrides).
+    backend = sys.argv[8] if len(sys.argv) > 8 else ""
+    model = sys.argv[9] if len(sys.argv) > 9 else ""
 
     result = None
     with open(ndjson_path) as f:
@@ -68,6 +71,10 @@ def main():
         "wall_sec":    int(wall),
         "exit":        int(exit_code),
     }
+    if backend:
+        event["backend"] = backend
+    if model:
+        event["model"] = model
     with open(run_log, "a") as f:
         f.write(json.dumps(event) + "\n")
 

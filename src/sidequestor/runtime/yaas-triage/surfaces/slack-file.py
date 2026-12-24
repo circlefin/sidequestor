@@ -20,7 +20,7 @@ slack-file.py — post a local file into Slack, or fetch the files attached to a
 
 The Slack MCP cannot do either. This is the sanctioned path for both. Quest uploads
 apply dispatch-target matching, an active quest with `allow_send: true` or a claimed
-approval for this exact file, the stale-thread hold, and timeline logging. Explicit
+approval for this exact file, and timeline logging. Explicit
 interactive uploads are allowed outside dispatches and are not logged to a quest.
 
 Dispatch detection reads SIDEQUESTOR_DISPATCH_TARGET, which a worker with a shell could
@@ -76,7 +76,6 @@ Exit codes:
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import stat
@@ -92,7 +91,7 @@ def _repo_root(start):
 
     NOT counted as `parent.parent`: that is correct only while every script sits directly
     in yaas-triage/, and silently resolves to yaas-triage/ itself once a script moves into
-    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on CLAUDE.md
+    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on AGENTS.md
     (a fresh clone has only CLAUDE.example.md) and NOT on .git (two git dirs here, none in
     fixtures). Ambient $REPO_ROOT is deliberately ignored: a stale value pointing at another
     checkout would pass any marker check and silently redirect writes. Test fixtures copy
@@ -120,18 +119,9 @@ sys.path.insert(0, str(SCRIPT_DIR.parent))
 from timeline_io import utc_now, quest_dir, append_timeline
 from tick_state import SLACK_CONVERSATION_RE
 import approval_store
+from action_guard import writing
 import slack_files
 
-
-def _load_slack_send():
-    """slack-send.py's thread reader and stale limit, so both senders hold identically."""
-    spec = importlib.util.spec_from_file_location("slack_send_shared", SCRIPT_DIR / "slack-send.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_slack_send = _load_slack_send()
 
 EXIT_FOR = {
     slack_files.OK: 0,
@@ -286,40 +276,14 @@ def _policy_reason(job):
     return None
 
 
-def _stale_reason(job, now=None):
-    """Same hold rule as slack-send.py: force-draft, or a thread that has gone quiet."""
-    if os.environ.get("YAAS_FORCE_DRAFT") == "1":
-        return "force-draft mode is active (YAAS_FORCE_DRAFT=1)"
-    if not job["thread_ts"]:
-        return None
-    now = now if now is not None else time.time()
-    newest = _slack_send._thread_last_activity(job["channel_id"], job["thread_ts"])
-    if newest is None:
-        return "could not read the thread to confirm it is still live"
-    approval = _claimed_approval(job)
-    freshest = newest
-    if approval and approval.get("reviewed_at"):
-        try:
-            reviewed = datetime.fromisoformat(
-                str(approval["reviewed_at"]).replace("Z", "+00:00")).timestamp()
-            freshest = max(newest, reviewed)
-        except (TypeError, ValueError, OverflowError):
-            pass
-    age_h = (now - freshest) / 3600.0
-    if age_h > _slack_send.STALE_HOURS:
-        return (f"newest message in the thread is {age_h:.1f}h old "
-                f"(limit {_slack_send.STALE_HOURS:.0f}h), so the conversation has moved on")
-    return None
-
-
 def _queue_for_review(job, reason):
     payload = {
         "quest_id": job["quest_id"],
         "quest_title": job["quest_id"],
-        "source": "stale_reply_guard",
+        "source": "force_draft",
         **approval_spec(job),
         "context": job["note"] + f" [held automatically: {reason}]",
-        "risk_reason": f"stale-reply guard: {reason}",
+        "risk_reason": reason,
     }
     out = subprocess.run(
         ["python3", str(SCRIPT_DIR.parent / "ledger" / "approval-helper.py"), "write",
@@ -363,8 +327,8 @@ def cmd_send(p):
     if reason:
         return _fail(f"send denied: {reason}", 1)
 
-    held = _stale_reason(job)
-    if held:
+    if os.environ.get("YAAS_FORCE_DRAFT") == "1":
+        held = "force-draft mode is active (YAAS_FORCE_DRAFT=1)"
         if job["interactive"]:
             return _fail(f"send denied: {held}; an interactive upload cannot be queued "
                          f"for quest review", 1)
@@ -380,16 +344,24 @@ def cmd_send(p):
                 "channel_id": job["channel_id"], "thread_ts": job["thread_ts"],
                 "approval_id": approval_id, "held_reason": held,
                 "message_text": job["comment"], "files": [_file_record(job)],
-                "note": job["note"] + " [auto-held by the stale-reply guard]"})
+                "note": job["note"] + " [held by force-draft mode]"})
         print(json.dumps({"held": True, "reason": held, "approval_id": approval_id,
                           "response_ts": "", "permalink": ""}))
         return 0
 
     try:
-        result = slack_files.upload(
-            job["path"], job["channel_id"], filename=job["filename"], title=job["title"],
-            thread_ts=job["thread_ts"], initial_comment=job["comment"] or None,
-            sha256=job["sha256"])
+        with writing(REPO_ROOT, ["slack", job["channel_id"]], approval_target(job),
+                     job.get("approval_id")) as finish:
+            try:
+                result = slack_files.upload(
+                    job["path"], job["channel_id"], filename=job["filename"], title=job["title"],
+                    thread_ts=job["thread_ts"], initial_comment=job["comment"] or None,
+                    sha256=job["sha256"])
+            except slack_files.SlackFileError as exc:
+                if exc.code != slack_files.OUTCOME_UNKNOWN:
+                    finish("rejected")
+                raise
+            finish()
     except slack_files.SlackFileError as exc:
         return _fail(str(exc), EXIT_FOR.get(exc.code, 2))
     except OSError as exc:
@@ -413,6 +385,15 @@ def cmd_send(p):
 
 
 def _log_sent(job, result):
+    if not job["quest_id"] and os.environ.get("SIDEQUESTOR_DISPATCH_TARGET") == "reactions":
+        from inbox import try_log_inbox
+        return try_log_inbox(REPO_ROOT, f"reaction-file:{result['file_id']}:{job['channel_id']}", {
+            "event": "message_sent", "channel_id": job["channel_id"],
+            "thread_ts": job["thread_ts"], "response_ts": result["response_ts"],
+            "permalink": result["permalink"], "message_text": job["comment"],
+            "note": job["note"] or f"Reaction file upload: {job['filename']}",
+            "files": [_file_record(job, result["file_id"])],
+        })
     if job["quest_id"]:
         qdir = quest_dir(REPO_ROOT, job["quest_id"])
         if qdir is None:

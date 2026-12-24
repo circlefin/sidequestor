@@ -34,6 +34,7 @@ modules.
 """
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -69,6 +70,9 @@ NON_WATCH_EXECUTABLES = {"cron-due", "reactions"}
 # whether to linkify, so a false negative there costs a hyperlink, not a broken watch.
 SLACK_CONVERSATION_RE = re.compile(r"[CDG][A-Z0-9]+")
 SLACK_MEMBER_RE = re.compile(r"[UW][A-Z0-9]+")
+SLACK_SEARCH_DATE_MODIFIER_RE = re.compile(
+    r"(?<![A-Z0-9_])(?:after|before|on|during):", re.IGNORECASE
+)
 
 # Which Slack id fields each watch type carries, and which namespace each one must be in.
 SLACK_ID_FIELDS = {
@@ -83,12 +87,33 @@ _SLACK_ID_SHAPES = {
 }
 
 
+def slack_search_query_problem(query):
+    """Return a validation error for a malformed or unsafe Slack search query."""
+    if not isinstance(query, str) or not query.strip():
+        return "query must be a non-empty Slack search expression"
+
+    quoted = False
+    outside_quotes = []
+    for char in query.strip():
+        if char == '"':
+            quoted = not quoted
+            outside_quotes.append(" ")
+            continue
+        outside_quotes.append(" " if quoted else char)
+    if quoted:
+        return "query must use balanced double quotes"
+    if SLACK_SEARCH_DATE_MODIFIER_RE.search("".join(outside_quotes)):
+        return ("query date modifiers are reserved; quote literal text such as "
+                "on:call; the checker applies the watch watermark")
+    return None
+
+
 def _repo_root(start):
     """The repo root is the nearest ancestor directory that contains yaas-triage/.
 
     NOT counted as `parent.parent`: that is correct only while every script sits directly
     in yaas-triage/, and silently resolves to yaas-triage/ itself once a script moves into
-    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on CLAUDE.md
+    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on AGENTS.md
     (a fresh clone has only CLAUDE.example.md) and NOT on .git (two git dirs here, none in
     fixtures). Ambient $REPO_ROOT is deliberately ignored: a stale value pointing at another
     checkout would pass any marker check and silently redirect writes. Test fixtures copy
@@ -124,16 +149,8 @@ NUMERIC_KNOBS = {
     "YAAS_CHECKER_HEALTH_RETAIN_DAYS": 30,
     "YAAS_TRIAGE_MAX_PARALLEL": 1,
     "YAAS_MIN_DISPATCH_SLICE": 300,
-    "YAAS_STALE_REPLY_HOURS": 168,
 }
 
-
-# Knobs whose reader honours a fraction, so validate_knobs() must not demand a whole number.
-# YAAS_STALE_REPLY_HOURS is read by surfaces/slack-send.py as float(), and Config.knob() is never
-# called for it, so `1.5` means a real 90-minute window rather than a value that floors to 1.
-# Everything else in NUMERIC_KNOBS is read either through Config.knob() (int(float(v)), floors) or
-# through a bare int() (ledger/housekeep.py raises on "0.5"), so a fraction there is unhonourable.
-FRACTIONAL_KNOBS = {"YAAS_STALE_REPLY_HOURS"}
 
 # Boolean feature switches use an intentionally narrow 0/1 interface. Accepting the many
 # spellings Python considers truthy makes a typo such as "off" silently ENABLE a network
@@ -144,7 +161,7 @@ BOOLEAN_KNOBS = {
 }
 
 DEFAULT_CHECKER_CONNECTORS = ("slack", "email", "github", "jira")
-KNOWN_CHECKER_CONNECTORS = frozenset((*DEFAULT_CHECKER_CONNECTORS, "telegram", "x"))
+KNOWN_CHECKER_CONNECTORS = frozenset((*DEFAULT_CHECKER_CONNECTORS, "telegram", "x", "notion"))
 UPSTREAM_CONNECTOR_ALIASES = {"gmail": "email"}
 
 
@@ -220,6 +237,22 @@ def load_environment(repo_root, environ=None):
     return _load_env_file(repo_root, os.environ if environ is None else environ)
 
 
+DEFAULT_WORKER_SLOTS = 10
+MAX_WORKER_SLOTS = 100
+
+
+def worker_slots(env):
+    key = "SIDEQUESTOR_WORKER_MAX_PARALLEL"
+    raw = str(env.get(key, env.get("YAAS_WORKER_MAX_PARALLEL", ""))).strip()
+    if not raw:
+        return DEFAULT_WORKER_SLOTS
+    if raw.isascii() and raw.isdigit() and len(raw) <= len(str(MAX_WORKER_SLOTS)):
+        value = int(raw)
+        if 1 <= value <= MAX_WORKER_SLOTS:
+            return value
+    raise BadEnvKnob(f"{key} must be an integer from 1 to {MAX_WORKER_SLOTS}")
+
+
 def validate_knobs(env):
     """Raise BadEnvKnob if any gate knob (or a YAAS_MAX_SPEND_* window) is set but non-numeric.
 
@@ -246,8 +279,7 @@ def validate_knobs(env):
           exact outcome this validator exists to refuse.
         * a bare int() reader (ledger/housekeep.py) raises outright on "0.5".
 
-        FRACTIONAL_KNOBS and the spend caps are exempt: their readers use float(), so
-        a fraction is a real value there — 1.5 hours, $12.50.
+        Spend caps accept fractional values.
         """
         v = str(v)
         if v == "" or bad(v):
@@ -262,10 +294,14 @@ def validate_knobs(env):
             return True
 
     offenders = []
+    try:
+        worker_slots(env)
+    except BadEnvKnob as exc:
+        offenders.append(str(exc))
     for k in NUMERIC_KNOBS:
         if k not in env:
             continue
-        if bad(env[k]) or (k not in FRACTIONAL_KNOBS and not_whole(env[k])):
+        if bad(env[k]) or not_whole(env[k]):
             offenders.append(f"{k}={env[k]}")
     for k, v in env.items():
         if k.startswith("YAAS_MAX_SPEND_") and bad(v):
@@ -279,6 +315,19 @@ def validate_knobs(env):
         offenders.append(str(exc))
     if offenders:
         raise BadEnvKnob(" ".join(offenders))
+
+
+def initial_watch_watermark(watch_type, now_ts):
+    """Replay the creation minute for Notion's rounded edit timestamps.
+
+    A watch created at :30 must still see an edit at :45 whose API timestamp is
+    :00. Other surfaces retain their existing exact creation-time semantics.
+    Explicit add-watch cursors are preserved by the caller.
+    """
+    if watch_type in {"notion_page", "notion_data_source", "notion_comments"}:
+        boundary = (int(float(now_ts)) // 60) * 60
+        return f"{max(0, boundary - 0.001):.6f}"
+    return now_ts
 
 
 def load_checker_connectors(env):
@@ -339,6 +388,22 @@ def _validate_string_list(path, field_name, value):
 
 def _entry_satisfies_required(entry, required):
     return any(all(entry.get(field) for field in alt) for alt in required)
+
+
+def schedule_timestamp_problem(watch_type, entry):
+    """Validate supplied one-shot timestamps for both watch-creation paths."""
+    if watch_type != "schedule" or "next_fire_ts" not in entry:
+        return None
+    value = entry["next_fire_ts"]
+    message = ("next_fire_ts must be a finite positive Unix timestamp in seconds "
+               "(a number or numeric string), not an ISO date")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return message
+    try:
+        timestamp = float(value)
+    except (ValueError, OverflowError):
+        return message
+    return None if math.isfinite(timestamp) and timestamp > 0 else message
 
 
 def slack_id_problem(watch_type, entry):
@@ -450,10 +515,10 @@ def gather_quests(quests_dir):
 class Config:
     """Everything the tick reads before deciding. A plain data holder; no behaviour."""
 
-    def __init__(self, triage_dir, environ=None):
+    def __init__(self, triage_dir, environ=None, *, repo_root=None):
         environ = os.environ if environ is None else environ
         self.triage_dir = Path(triage_dir).resolve()
-        self.repo_root = _repo_root(self.triage_dir)
+        self.repo_root = Path(repo_root).resolve() if repo_root is not None else _repo_root(self.triage_dir)
         self.env = load_environment(self.repo_root, environ)
         validate_knobs(self.env)
 
@@ -490,6 +555,45 @@ class Config:
         if connector not in self.checker_connectors:
             return False
         return connector != "slack" or self.enabled("YAAS_SLACK_CHECKERS_ENABLED")
+
+    def require_checker_enabled(self, watch_type, *, allow_dormant=False):
+        if not allow_dormant and not self.checker_enabled(watch_type):
+            upstream = self.watch_manifests.get(watch_type, {}).get('upstream', watch_type)
+            connector = UPSTREAM_CONNECTOR_ALIASES.get(upstream, upstream)
+            raise BadEnvKnob(f"connector_disabled:{connector}: watch type {watch_type!r} is disabled; "
+                "check SIDEQUESTOR_CHECKER_CONNECTORS and SIDEQUESTOR_SLACK_CHECKERS_ENABLED, "
+                "or pass --allow-dormant to intentionally create an inactive watch")
+
+    def active_checker_ids(self):
+        """Enabled live watches, or None when unreadable state prevents safe cleanup."""
+        live = set()
+        try:
+            directories = list(self.quests_dir.iterdir())
+        except FileNotFoundError:
+            return live
+        except OSError:
+            return None
+        try:
+            for directory in directories:
+                if not directory.is_dir():
+                    continue
+                try:
+                    data = json.loads((directory / 'watch.json').read_text())
+                except FileNotFoundError:
+                    continue
+                watches = data['watches']
+                if not isinstance(watches, list):
+                    return None
+                for watch in watches:
+                    if not isinstance(watch, dict) or not watch.get('watch_id'):
+                        continue
+                    # An identifiable malformed watch may still need diagnosis;
+                    # retain its record without reviving other disabled watches.
+                    if not watch.get('type') or self.checker_enabled(watch['type']):
+                        live.add(watch['watch_id'])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return live
 
 
 def main():

@@ -41,7 +41,7 @@ async def _authorize(api_id, phone, credential_id, api_hash):
         from telethon import TelegramClient
         from telethon.sessions import StringSession
     except ImportError as exc:
-        raise CredentialError("Telethon is not installed; run pip install 'sidequestor[telegram]'") from exc
+        raise CredentialError("Cannot import Telethon. Use Sidequestor's Python interpreter and check the Sidequestor installation.") from exc
 
     client = TelegramClient(StringSession(), int(api_id), api_hash)
     try:

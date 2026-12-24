@@ -89,9 +89,11 @@ class Misconfig(Exception):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import read_pacing
 import result
 
 def jira_get(path, timeout=30):
+    read_pacing.before_read("JIRA", Transient)
     r = subprocess.run([JIRA_CALL, "GET", path], capture_output=True, text=True, timeout=timeout)
     detail = (r.stderr or "").strip().splitlines()
     msg = detail[-1] if detail else f"jira-call.sh exit {r.returncode}"

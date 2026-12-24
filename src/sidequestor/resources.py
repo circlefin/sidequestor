@@ -138,6 +138,11 @@ def sync_resources(workspace: Workspace) -> Path:
     packaged_skills = files("sidequestor").joinpath("runtime", "yaas-triage", "skills")
     with as_file(packaged_skills) as source:
         shutil.copytree(source, destination / "skills")
+    # Default quest artifacts: each quest's `artifact` link points through
+    # `.yaas/engine/current/artifacts/`, so an upgrade carries the new version with it.
+    packaged_artifacts = files("sidequestor").joinpath("runtime", "artifacts")
+    with as_file(packaged_artifacts) as source:
+        shutil.copytree(source, destination / "artifacts")
     operating = destination / "OPERATING.md"
     operating_resource = files("sidequestor").joinpath("package_data", "OPERATING.md")
     operating.write_text(operating_resource.read_text())

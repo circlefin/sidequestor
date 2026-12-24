@@ -16,7 +16,7 @@
 # limitations under the License.
 
 """
-checkers/reactions.py — scan Slack for the configured process, draft, save, and adopt reactions
+checkers/reactions.py — scan Slack for the configured process, draft, save, adopt, and expand reactions
 applied by the user since the 60-day cutoff. Diffs against processed-set state files. Writes
 state/triage/pending_reactions.json if anything is new.
 
@@ -46,6 +46,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from reaction_config import load_reaction_emojis
+from inbox import write_json
 
 
 def sgtnow():
@@ -93,6 +94,8 @@ def initialization_epoch(repo_root):
     for path in candidates:
         try:
             data = json.loads(path.read_text())
+            if not isinstance(data, dict):
+                raise ValueError("invalid initialization data")
             value = data.get("initialized_at") or data.get("created_at")
             if value:
                 return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
@@ -101,7 +104,7 @@ def initialization_epoch(repo_root):
     return None
 
 
-def main():
+def _main():
     mcp_call, cutoff, repo_root, pending_path = sys.argv[1:5]
     state_dir = os.path.join(repo_root, "state")
     init_epoch = initialization_epoch(repo_root)
@@ -117,6 +120,7 @@ def main():
         (emojis["draft"],   "writing_hand_replied.json",      "replied_timestamps"),
         (emojis["save"],    "floppy_disk_saved.json",         "saved_timestamps"),
         (emojis["adopt"],   "incoming_envelope_adopted.json", "adopted_timestamps"),
+        (emojis["expand"],  "magic_wand_expanded.json", "expanded_timestamps"),
     ]
 
     # A blocked worker item may no longer carry its original trigger reaction. Keep
@@ -125,20 +129,95 @@ def main():
     existing_pending = load_pending(pending_path)
     pending = dict(existing_pending)
     truncated = []
+    sources_path = os.path.join(state_dir, "reaction-sources.json")
+    receipt_path = Path(state_dir) / 'triage/reaction-lifecycle.json'
+    receipt_data = json.loads(receipt_path.read_text()) if receipt_path.exists() else {'items': {}}
+    terminal = receipt_data.get('items') if isinstance(receipt_data, dict) else None
+    if not isinstance(terminal, dict) or any(not isinstance(r, dict) for r in terminal.values()):
+        raise ValueError('invalid reaction lifecycle receipts; dispatch must remain held')
+    try:
+        with open(sources_path) as handle:
+            sources = json.load(handle)
+    except (OSError, ValueError):
+        sources = {}
+    if not isinstance(sources, dict):
+        sources = {}
+    sources = {k: v for k, v in sources.items() if isinstance(v, dict)}
 
+    baseline_path = Path(state_dir) / "triage/reaction-expand-baseline.json"
+    baseline = json.loads(baseline_path.read_text()) if baseline_path.exists() else {}
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("seen_timestamps", []), list):
+        raise ValueError("invalid expand baseline; dispatch must remain held")
+
+    # Prune every role before publishing any page. A later role might never
+    # be searched if Slack interrupts the sweep.
+    known_by_emoji = {}
     for emoji, fname, key in emoji_specs:
         state_file = os.path.join(state_dir, fname)
-        processed, skipped = set(), set()
-        if os.path.exists(state_file):
-            try:
-                s = json.load(open(state_file))
-                processed = set(s.get(key, []))
-                skipped = set((s.get("skipped_notes") or {}).keys())
-            except Exception:
-                pass
-        known = processed | skipped
+        # A missing history is normal on first use. An unreadable history
+        # must not turn the entire search window into fresh commands.
+        history = json.loads(Path(state_file).read_text()) if os.path.exists(state_file) else {}
+        if (not isinstance(history, dict) or not isinstance(history.get(key, []), list)
+                or not isinstance(history.get("skipped_notes", {}), dict)):
+            raise ValueError(f"invalid reaction history: {fname}")
+        known = set(history.get(key, [])) | set(history.get("skipped_notes", {}))
+        initializing_expand = emoji == emojis["expand"] and baseline.get("emoji") != emoji
+        if emoji == emojis["expand"] and not initializing_expand:
+            known.update(baseline.get("seen_timestamps", []))
+        known.update(iid.partition(':')[2] for iid, record in terminal.items()
+                     if iid.partition(':')[0] == emoji and (record.get('final') or record.get('review_pending')))
 
+        known_by_emoji[emoji] = known
+        retained = [ts for ts in existing_pending.get(emoji, []) if ts not in known]
+        if retained and not initializing_expand:
+            pending[emoji] = retained
+        else:
+            pending.pop(emoji, None)
+
+    def publish():
+        # The triage lock serializes queue writers. Publish coordinates first:
+        # a crash can leave extra metadata, never a new item without its source.
+        if pending:
+            write_json(sources_path, {f"{name}:{ts}": sources.get(f"{name}:{ts}", {"message_ts": ts})
+                                      for name, timestamps in pending.items() for ts in timestamps})
+            write_json(pending_path, pending)
+        else:
+            Path(pending_path).unlink(missing_ok=True)
+
+    # Keep pre-existing expand items quarantined even across a failed
+    # initialization. Only a complete search may activate the new emoji.
+    expand = emojis["expand"]
+    if baseline.get("emoji") != expand and existing_pending.get(expand):
+        baseline = {"initializing": expand, "seen_timestamps": normalized_timestamps(
+            existing_pending[expand] + (baseline["seen_timestamps"]
+                                        if baseline.get("initializing") == expand else []))}
+        write_json(baseline_path, baseline)
+    if pending != existing_pending:
+        publish()
+
+    # This is a scheduling hint only. Never persist a Slack cursor or move
+    # the initialization watermark. Restart interrupted searches at page one.
+    resume_path = Path(state_dir) / "triage/reaction-search-resume.json"
+    order = list(known_by_emoji)
+    if resume_path.exists():
+        try:
+            first = json.loads(resume_path.read_text())
+            index = order.index(first)
+            order = order[index:] + order[:index]
+        except (ValueError, OSError):
+            pass
+
+    def interrupted(emoji, code):
+        # Give the failed role first chance after cooldown. If the very first
+        # role fails, rotate so a persistently failing query cannot starve peers.
+        write_json(resume_path, order[1] if len(order) > 1 and emoji == order[0] else emoji)
+        return code
+
+    for emoji in order:
+        known = known_by_emoji[emoji]
+        initializing_expand = emoji == emojis["expand"] and baseline.get("emoji") != emoji
         cursor = ""
+        seen_cursors = set()
         new_ts = []
         pages = 0
         while True:
@@ -146,33 +225,66 @@ def main():
                     "sort": "timestamp", "sort_dir": "desc"}
             if cursor:
                 args["cursor"] = cursor
-            r = subprocess.run(
-                [mcp_call, "slack_search_public_and_private", json.dumps(args)],
-                capture_output=True, text=True, timeout=30,
-            )
+            try:
+                r = subprocess.run(
+                    [mcp_call, "slack_search_public_and_private", json.dumps(args)],
+                    env={**os.environ, "SQ_REACTION_SEARCH": "1"},
+                    capture_output=True, text=True, timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                # The adapter's own HTTP timeout is also 30s, so this deadline can win
+                # the race before the adapter reports exit 4. Same transient class;
+                # earlier pages have already been checkpointed.
+                print("REACTIONS_TRANSIENT_ERROR: Slack adapter timed out", file=sys.stderr)
+                print(f"{sgtnow()}  REACTIONS_TRANSIENT_ERROR=1")
+                return interrupted(emoji, 4)
             if r.returncode != 0:
                 detail = (r.stderr or r.stdout or "Slack adapter failed").strip().splitlines()[0]
                 kind = {1: "AUTH", 3: "BAD_ARGS", 4: "TRANSIENT"}.get(r.returncode, "ERROR")
                 print(f"REACTIONS_{kind}_ERROR: {detail}", file=sys.stderr)
                 print(f"{sgtnow()}  REACTIONS_{kind}_ERROR=1")
-                return r.returncode
+                if not pages and emoji == order[0] and "local cooldown:" in detail:
+                    return r.returncode
+                return interrupted(emoji, r.returncode)
             if not r.stdout.strip():
                 print("REACTIONS_ERROR: Slack adapter returned no payload", file=sys.stderr)
                 print(f"{sgtnow()}  REACTIONS_ERROR=1")
-                return 2
+                return interrupted(emoji, 2)
             try:
                 d = json.loads(r.stdout)
-            except Exception:
+            except ValueError:
                 print("REACTIONS_ERROR: Slack adapter returned malformed JSON", file=sys.stderr)
                 print(f"{sgtnow()}  REACTIONS_ERROR=1")
-                return 2
-            text = d.get("results", "")
+                return interrupted(emoji, 2)
+            if (not isinstance(d, dict) or not isinstance(d.get("results"), str)
+                    or not isinstance(d.get("pagination_info", ""), str)):
+                print("REACTIONS_ERROR: invalid search results", file=sys.stderr)
+                print(f"{sgtnow()}  REACTIONS_ERROR=1")
+                return interrupted(emoji, 2)
+            text = d["results"]
             blocks = re.split(r"### Result \d+ of \d+", text)
             page_ts = []
+            source_changed = False
             for b in blocks[1:]:
                 m = re.search(r"Message_ts: ?([0-9]+\.[0-9]+)", b)
                 if m:
-                    page_ts.append(m.group(1))
+                    ts = m.group(1)
+                    page_ts.append(ts)
+                    url = re.search(r"https://[A-Za-z0-9.-]+\.slack\.com/archives/([A-Z0-9]+)/p\d+[^\s<>`\"')]*", b)
+                    channel = re.search(r"Channel(?:_id)?:\s*([CDG][A-Z0-9]+)\b", b)
+                    source = {"message_ts": ts}
+                    if url:
+                        source.update(permalink=url.group(0), channel_id=url.group(1))
+                    elif channel:
+                        source["channel_id"] = channel.group(1)
+                    iid = f"{emoji}:{ts}"
+                    previous = sources.get(iid, {})
+                    sources[iid] = {**previous, **source}
+                    source_changed |= previous != sources[iid] and ts in pending.get(emoji, [])
+            if len(page_ts) != len(blocks) - 1:
+                print("REACTIONS_ERROR: missing message timestamp", file=sys.stderr)
+                print(f"{sgtnow()}  REACTIONS_ERROR=1")
+                return interrupted(emoji, 2)
             for ts in page_ts:
                 # Slack search is date-granular. Filter again by exact timestamp so a
                 # same-day reaction from before `yaas init` cannot enter the first run.
@@ -180,11 +292,24 @@ def main():
                     continue
                 if ts not in known:
                     new_ts.append(ts)
+            if new_ts and not initializing_expand:
+                merged = normalized_timestamps(pending.get(emoji, []) + new_ts)
+                if source_changed or merged != pending.get(emoji):
+                    pending[emoji] = merged
+                    publish()
+                    print(f"DIRTY_REACTION: {emoji} → {len(merged)} pending", file=sys.stderr)
+                new_ts.clear()
             pages += 1
             m = re.search(r"cursor `([^`]+)`", d.get("pagination_info", "") or "")
-            if not m or not page_ts:
+            if not m:
                 break
+            # A filtered page can be empty while later pages still have hits.
+            if m.group(1) in seen_cursors:
+                print("REACTIONS_ERROR: pagination stalled", file=sys.stderr)
+                print(f"{sgtnow()}  REACTIONS_ERROR=1")
+                return interrupted(emoji, 2)
             cursor = m.group(1)
+            seen_cursors.add(cursor)
             if pages >= MAX_PAGES:
                 # Hit our own page cap with more results waiting. Every other checker
                 # reports this as complete=false; this sweep has no watermark to
@@ -193,33 +318,32 @@ def main():
                 truncated.append(emoji)
                 break
 
-        retained = [ts for ts in existing_pending.get(emoji, []) if ts not in known]
-        merged = normalized_timestamps(retained + new_ts)
-        if merged:
-            pending[emoji] = merged
-            print(f"DIRTY_REACTION: {emoji} → {len(pending[emoji])} new", file=sys.stderr)
-        else:
-            pending.pop(emoji, None)
+        if initializing_expand:
+            # Enabling a new action must not turn existing decorative reactions
+            # into edit/execute requests. Only subsequent new matches are queued.
+            if emoji not in truncated:
+                held = baseline.get("seen_timestamps", []) if baseline.get("initializing") == emoji else []
+                write_json(baseline_path, {"emoji": emoji,
+                                           "seen_timestamps": normalized_timestamps(new_ts + held)})
 
+    resume_path.unlink(missing_ok=True)
     if truncated:
         print(f"REACTIONS_TRUNCATED={','.join(sorted(set(truncated)))}", file=sys.stderr)
         print(f"{sgtnow()}  REACTIONS_TRUNCATED=1")
 
-    if pending:
-        pending_parent = os.path.dirname(pending_path)
-        os.makedirs(pending_parent, exist_ok=True)
-        pending_tmp = pending_path + ".tmp"
-        with open(pending_tmp, "w") as handle:
-            json.dump(pending, handle, indent=2)
-        os.replace(pending_tmp, pending_path)
-        print(f"{sgtnow()}  REACTIONS_DIRTY=1")
-    else:
-        try:
-            os.unlink(pending_path)
-        except FileNotFoundError:
-            pass
-        print(f"{sgtnow()}  REACTIONS_DIRTY=0")
+    if not pending:
+        Path(pending_path).unlink(missing_ok=True)
+        write_json(sources_path, {})
+    print(f"{sgtnow()}  REACTIONS_DIRTY={int(bool(pending))}")
     return 0
+
+
+def main():
+    try:
+        return _main()
+    except (ValueError, TypeError, OSError) as exc:
+        print(f"REACTIONS_ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -137,7 +137,7 @@ async def query(params):
         from telethon import TelegramClient
         from telethon.sessions import StringSession
     except ImportError as exc:
-        raise CredentialError("Telethon is not installed; run pip install 'sidequestor[telegram]'") from exc
+        raise CredentialError("Cannot import Telethon. Use Sidequestor's Python interpreter and check the Sidequestor installation.") from exc
 
     deadline = time.monotonic() + 18
     credential_id = params.get("credential_id", "default")

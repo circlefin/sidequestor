@@ -23,7 +23,8 @@ yaas-triage/
 │   └── tick_dispatch.py      ←   the dispatch gates: slack-need, budget/fanout/slice
 ├── triage-loop.sh            ← the launchd wrapper that sleeps between ticks (runs tick.py)
 ├── checkers/                 ← one script per watch type (plugin directory)
-│   ├── slack_thread.py · slack_channel.py · slack_dm.py · slack_mention.py
+│   ├── notion_page.py · notion_data_source.py · notion_comments.py ← known Notion resources
+│   ├── slack_thread.py · slack_channel.py · slack_dm.py · slack_mention.py · slack_search.py
 │   ├── schedule.py · email.py
 │   ├── jira.py               ← Jira issues via ../surfaces/jira-call.sh (no MCP needed)
 │   ├── github_pr.py          ← PR activity via `gh search prs`
@@ -49,6 +50,8 @@ yaas-triage/
 ├── setup/                    ← one-time install (setup.sh, install-launchd*.sh, plist templates)
 └── skills/                   ← generic worker skills (loaded on demand)
     ├── yaas-quest-creation/  ← scaffolds new quest folders (new-quest.py)
+    ├── yaas-quest-dream/     ← dream pass: re-read a quest, fix coverage, refresh drafts
+    ├── yaas-quest-artifact/  ← build, check and apply a quest's one view-only artifact
     ├── yaas-gmail-reply/     ← threaded Gmail reply utility (gmail-reply.py)
     ├── yaas-gdoc-anchored-comments/ ← guarded, verified inline Google Doc comments
     ├── yaas-answering-quality/ ← bot reply quality rules
@@ -78,7 +81,7 @@ logs/
 
 .env                          ← per-install secrets + knobs (gitignored)
 .env.example                  ← template for new installs
-CLAUDE.md / AGENTS.md          ← optional user-owned worker instructions (never written by Sidequestor)
+AGENTS.md          ← optional user-owned worker instructions (never written by Sidequestor)
 ARCHITECTURE.md               ← full system design
 ```
 
@@ -110,7 +113,7 @@ Environment variables available to all checkers (exported by the orchestrator af
 
 ### The reactions sweep
 
-`checkers/reactions.py` is special — it doesn't follow the per-entry interface. It runs once per triage tick (called directly by the orchestrator with 4 positional args) and sweeps Slack globally for the configured process, draft, save, and adopt reactions across a 60-day window. `.env.example` lists their defaults and override variables. The configured names still map to fixed semantic state files under `state/`. New reactions → writes `state/triage/pending_reactions.json`.
+`checkers/reactions.py` is special — it doesn't follow the per-entry interface. It runs once per triage tick (called directly by the orchestrator with 4 positional args) and sweeps Slack globally for the configured process, draft, save, adopt, and expand reactions across a 60-day window. `.env.example` lists their defaults and override variables. The configured names still map to fixed semantic state files under `state/`. New reactions → writes `state/triage/pending_reactions.json`.
 
 ### Watermark lag
 
@@ -133,6 +136,7 @@ Keep the lag as small as the source allows. Every second of lag widens the windo
     {"type": "slack_channel", "channel_id": "C...", "last_checked_ts": "0", "reason": "..."},
     {"type": "slack_dm",      "channel_id": "D...", "user_id": "U...", "last_checked_ts": "0", "reason": "..."},
     {"type": "slack_mention", "user_id": "U...",    "last_checked_ts": "0", "reason": "..."},
+    {"type": "slack_search",  "query": "\"docs.google.com\"", "reason": "..."},
     {"type": "schedule",      "cron": "0 9 * * 1", "tz": "Asia/Singapore", "last_checked_ts": "0", "reason": "..."},
     {"type": "email",         "query": "from:partner@company.com subject:Re:", "last_checked_ts": "0", "reason": "..."},
     {"type": "jira",          "jql": "labels=my-label", "last_checked_ts": "0", "reason": "..."},
@@ -153,12 +157,16 @@ Keep the lag as small as the source allows. Every second of lag widens the windo
 
 `.lag` note: `github_issue.lag = 30`, same as `github_pr` and for the same reason (GitHub's search index is eventually consistent).
 
-`last_checked_ts` is always a Unix epoch float string. The orchestrator is the sole owner of this field — the worker must never modify existing entries (it may only append new ones).
+`last_checked_ts` is always a Unix epoch float string. The orchestrator is the sole owner of this field — the worker must never modify existing entries (it may only append new ones). `sq watch` supplies the creation-time watermark when it is omitted; set an earlier value only when an intentional backfill is wanted.
+
+`slack_search` accepts a Slack search expression in `query`; the query is its watch identity. The checker adds the safe date boundary itself, so `after:`, `before:`, `on:`, and `during:` are reserved and rejected in the supplied query. Quote literal text that looks like a date modifier. Its shared search helper holds the watermark 120 seconds behind Slack's eventually consistent search index, paginates bounded prefixes, and filters exact timestamps after the stored watermark. This is a finite safety window: a message indexed later can be missed. The default watch starts at creation time; an earlier explicit watermark can backfill in bounded prefixes. Results span public and private conversations and DMs the connected account can search; follow quest audience rules before sharing message content. Bot-authored results are skipped, and their message bodies are not copied into triage logs. Add `-from:<@USER_ID>` if Sidequestor may post messages that match the query, to prevent self-triggering.
 
 In an interactive session, retire an obsolete entry by persistent ID with
 `sq watch retire <quest_id> <watch_id> "<reason>"`. The helper shares the triage lock, removes
-exactly one watch atomically, and records `watch_retired` in the quest timeline. It refuses to
-run during a tick. There is no replace command; retire the old watch, then add the new one.
+exactly one watch atomically, and records `watch_retired` in the quest timeline. During a tick
+(always the case inside a dispatch) it checks the watch, queues the retirement in the quest's
+`watch-retire-queue.json` and prints `"queued": true`; the next tick applies the queue before it
+checks any watch. There is no replace command; retire the old watch, then add the new one.
 
 Old quests may carry six dead arrays at the bottom (`threads`, `dm_partners`, `channels`, `schedules`, `emails`, `reactions`) — harmless legacy. New quests created via `new-quest.py` only have `watches[]`.
 
@@ -172,9 +180,16 @@ Old quests may carry six dead arrays at the bottom (`threads`, `dm_partners`, `c
   "created": "2026-...T...Z",
   "priority": "normal",                        // high | normal | low
   "allow_send": false,                         // true = worker can send directly
-  "retire_slack_threads_after_days": 14        // optional; int / false / null — see ARCHITECTURE.md §6
+  "retire_slack_threads_after_days": 14,       // optional; int / false / null — see ARCHITECTURE.md §6
+  "worker": {"agent": "claude", "model": "…", "effort": "high"}  // optional; any field may be omitted
 }
 ```
+
+`worker` overrides the global `.env` worker for this quest only; missing fields inherit
+`SIDEQUESTOR_AGENT` / `SIDEQUESTOR_<AGENT>_MODEL` / `_EFFORT`. Change it with
+`sq quest set-worker <id> [--agent] [--model] [--effort] [--clear]` (never by hand during a
+tick; the helper holds the triage lock and audits the change). If that agent is not ready,
+triage dispatches the global agent and logs a `worker_fallback` timeline event.
 
 ---
 
@@ -232,6 +247,9 @@ Besides ordinary review drafts, the approval ledger carries dashboard-submitted 
 instructions. `enqueue-instruction <json>` durably records one distinct reviewed item without
 touching `watch.json`; `tick.py` calls `arm-pending-instructions` under the global triage lock on
 the next cycle. It is for the dashboard and `sq queue` only and refuses inside a dispatch.
+For its own obsolete, untouched pending draft, a dispatched worker can run
+`sq approval retire <approval_id> "<specific reason>"`. The dashboard records the
+actor and reason. Edited, restored and approved items are protected.
 Workers claim with `start`, close successful work with `done`, and use
 `abandon <id> <reason>` only when an expired manual-instruction lease makes the outcome uncertain.
 
@@ -262,6 +280,16 @@ GWS release contains the upstream fix.
 
 Deterministic quest scaffolding. Takes a JSON spec on argv or stdin, creates the four-file folder under `state/quests/active/`, validates fields, injects `last_checked_ts` so the worker can never forget it. See `.yaas/engine/current/skills/yaas-quest-creation/SKILL.md`.
 
+### `sq slack-channel`
+
+Create private channels, invite users, and set topics/descriptions through the rotating
+Slack user token. Read `yaas-slack-channel/SKILL.md` for payloads, exact approvals, and
+uncertain-outcome handling. Creation always sets `is_private: true`. Existing installs
+need the three `groups:write*` scopes, app reinstallation, and `sq setup` reauthorization.
+Use `interactive: true` only for explicit manual work outside dispatch; otherwise pass
+an active `quest_id` with send permission or an exact claimed approval. Force-draft
+mode blocks all channel mutations. Successful quest operations log automatically.
+
 ### `sq slack-file`
 
 `$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/surfaces/slack-file.py`. The Slack MCP can neither upload a
@@ -271,7 +299,7 @@ For interactive upload and download instructions, load
 
 - `send '<json>'` uploads a local file into a conversation (`channel_id` must be `C…`/`D…`/`G…`). Same
   checks as `slack-send.py`: dispatch target, active quest with `allow_send` or a claimed
-  `remote_request` approval, stale-thread hold, timeline logging with the file's SHA-256.
+  `remote_request` approval, timeline logging with the file's SHA-256.
 - `approval-spec '<json>'` prints the `{action_type, target, message_text}` to merge into
   `sq approval write`. The target pins path, filename, title, size and SHA-256.
 - `fetch '<json>'` downloads a message's attachments (`channel_id` + `ts`, or `file_id`) into a fresh
@@ -306,21 +334,40 @@ can be disabled workspace-wide with
 ## Setup (first time or new colleague)
 
 ```bash
-git clone <this repo>
-cd <repo>
-cp .env.example .env             # configure the adapters you use
-bash "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/setup/setup.sh"
-bash "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/ops/doctor.sh"          # is this machine configured (real creds, PATH, plist)
-python3 "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/ops/health-monitor.py"   # is it working right now
-bash "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/tests/run-all.sh"     # is the code correct (fixtures, safe any time)
+uv tool install sidequestor
+uv tool update-shell
+# Open a new terminal if sq is not yet on PATH.
+mkdir -p "$HOME/sidequestor"
+cd "$HOME/sidequestor"
+sq init .
+sq setup --manifest > slack-app-manifest.yaml
+# Create/install your Slack app from the manifest, then configure this exact folder.
+sq --workspace . setup
+sq --workspace . doctor
 ```
 
-With local Slack checking enabled, `setup.sh` walks through Slack OAuth (PKCE flow, no client secret needed), stores the complete rotating user-token bundle
+For another workspace, replace the folder above. Always use `--workspace` for a
+new workspace or a repair aimed at a particular folder; changing directory alone
+does not override an exported workspace or saved default. `sq init` also prints
+the exact next setup command. Ordinary `sq start`, `sq stop`, and `sq setup` use
+explicit selection, then environment, then saved default, then current directory.
+Never combine `--workspace` and `--instance`. `sq setup --select-workspace` offers
+only current, valid registrations and rechecks the selected identity before saving.
+Use `sq instances list --all` to inspect stale or missing registrations, then
+`sq --workspace /path/to/workspace instances register` to refresh a known folder.
+Do not edit the managed engine or launch its legacy setup script to install package jobs.
+
+With local Slack checking enabled, `sq --workspace . setup` walks through Slack OAuth (PKCE flow, no client secret needed), stores the complete rotating user-token bundle
 in macOS Keychain at `(service=slack-oauth-token-bundle, account=yaas)`, runs a connectivity check,
-and offers the triage, independent heartbeat, and dashboard launchd jobs. It can also initialize
-opt-in daily template tracking and run verification. Each user creates their own Slack app at
-https://api.slack.com/apps from the manifest printed by `setup.sh --manifest`; the manifest and
-OAuth flow share `setup/yaas-app-config.json`, so their scopes cannot drift.
+and installs the triage, independent heartbeat, and dashboard launchd jobs after verification.
+Each user creates their own Slack app at
+https://api.slack.com/apps from the manifest printed by `sq setup --manifest`; the manifest and
+OAuth flow share `setup/yaas-app-config.json`, so their scopes cannot drift. The list
+includes `channels:write` and `channels:write.invites` alongside the private-channel
+`groups:write`, `groups:write.invites` and `groups:write.topic` scopes. The public-channel
+scopes are not needed for the private onboarding interface; channel creation through
+`sq slack-channel` remains private-only. Existing apps must add new scopes, reinstall
+and rerun `sq setup` to re-authorize; upgrading the package alone does not grant access.
 
 The deterministic Slack adapter refreshes within five minutes of access-token expiry. It also
 refreshes and retries once after a definitive token rejection. `python3 "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/surfaces/slack_credentials.py" status`
@@ -359,8 +406,37 @@ used by the package lifecycle; do not run them for a Sidequestor workspace.
 
 ## Configurable knobs (in `.env`)
 
-`.env.example` is the canonical list with full reasoning. The knobs most likely to
-come up while debugging:
+The workspace `.env.example` (materialized from packaged `env.example`) is the
+documented settings catalog with full reasoning, not a single
+source of all runtime defaults. The dashboard settings view imports numeric/switch
+defaults from `tick_state.py` and emoji defaults from `reaction_config.py`, plus
+display copies of fallback values from other runtime consumers in `dashboard_settings.py`. Exported
+dashboard process values override `.env`; an absent value uses its runtime fallback,
+while explicit empty values remain visible as empty. The Python loader uses the
+first duplicate assignment; avoid duplicates because a sourced shell can use the last. The gear dialog lists `.env`
+entries first and masks credentials. `SIDEQUESTOR_OPEN_IN` selects dashboard launch
+buttons independently of `SIDEQUESTOR_AGENT`: `codex` (default), `claude`, `cursor`
+(folder only, no prompt), or `terminal`. Onboarding asks the owner to choose early.
+
+### Maintaining configuration defaults
+
+The duplicated defaults are an accepted stabilization decision. Runtime consumers
+remain authoritative; `dashboard_settings.FALLBACKS` contains display copies for
+settings not already imported from shared definitions. Adding a new template entry
+does not automatically add its runtime default to that table.
+
+When adding a variable or changing a fallback, review the runtime reader, dashboard
+mirror/shared import, shipped `package_data/env.example`, setup/provisioning values,
+and relevant docs together. Check unset, explicit, empty and process-overridden
+values, plus aliases where applicable. Add focused runtime and display regression
+coverage. Keep credentials redacted and preserve existing user settings. Do not
+centralize defaults as incidental cleanup.
+
+The full rationale, checklist and corrected Cursor permission-default example are
+recorded in the package repository at
+`docs/architecture-decisions/0006-ACCEPTED-CONFIG-DEFAULT-DUPLICATION.md`.
+
+The knobs most likely to come up while debugging:
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -371,12 +447,18 @@ come up while debugging:
 | `SIDEQUESTOR_MAX_SPEND_24H` | 250 | Daily dollar ceiling. |
 | `SIDEQUESTOR_MAX_DISPATCH_6H` | 250 | Dispatch-count ceiling. The only ceiling that works under the codex/cursor backends, which report no cost. |
 | `SIDEQUESTOR_MAX_TARGET_DISPATCH_PER_HOUR` | 25 | Per-target breaker; logs `gate_target_breaker_open`. |
-| `SIDEQUESTOR_MAX_DISPATCH_FANOUT` | 4 | Max agent invocations per tick. Extra targets are deferred (`gate_dispatch_deferred`) with watermarks untouched. |
+| `SIDEQUESTOR_WORKER_MAX_PARALLEL` | 10 | Concurrent quest workers across quests (1–100). Changes apply next scan. |
+| `SIDEQUESTOR_MAX_DISPATCH_FANOUT` | 4 | Max quest launches per tick, excluding reactions. Extra targets are deferred (`gate_dispatch_deferred`) with watermarks untouched. |
 | `SIDEQUESTOR_UNACKED_PROMOTE` | 3 | Dispatches a watch may go unacked in the ledger before it starts backing off (5m doubling to a 24h cap). It keeps retrying forever and is never parked; the dashboard shows it as `backing off` with the worker's last error. |
 | `SIDEQUESTOR_APPROVAL_LEASE_MIN` | 45 | Minutes a worker approval lease remains claimable before the dashboard can reclaim it. |
 | `SIDEQUESTOR_CHECKER_ERROR_PROMOTE` | 6 | Consecutive checker errors before backoff becomes `misconfig`. |
-| `SIDEQUESTOR_TRIAGE_MAX_PARALLEL` | 1 | Peak concurrent Slack calls. Raising this makes rate-limit trips much more likely. |
+| `SIDEQUESTOR_TRIAGE_INTERVAL` | 20 | Minimum seconds between regular starts. A long tick consumes the interval. Reviews and reactions can wake the loop early. |
+| `SIDEQUESTOR_SLACK_READ_SPACING_MS` | 1300 | Milliseconds between starts within each independent thread, channel and search queue. Accepts 0–2000. Shared cooldowns always apply, even with zero spacing. |
+| `SIDEQUESTOR_SLACK_{THREAD,CHANNEL,SEARCH}_READ_SPACING_MS` | Inherit Slack | Optional per-queue overrides. DMs, mentions and reactions share search. |
+| `SIDEQUESTOR_{GITHUB,JIRA,NOTION,GMAIL,TELEGRAM,X}_READ_SPACING_MS` | 1000, 250, 350, 0, 0, 0 respectively | One gap per service across quest readers. GitHub issues and PRs share a queue. Notion retains its per-credential queue. All spacing settings accept 0–2000 ms. |
+| `SIDEQUESTOR_TRIAGE_MAX_PARALLEL` | 1 | Concurrent quest readers. All readers in this workspace share each queue’s pacing and cooldowns. |
 | `SIDEQUESTOR_LOG_RETAIN_DAYS` | 14 | Per-dispatch worker logs older than N days are deleted each tick. `0` disables. |
+| `SIDEQUESTOR_UPDATE_CHECK` | 1 | Daily PyPI release check by the heartbeat job, cached in `state/update-status.json` and shown in the dashboard header and `sq doctor`. `0` disables. Never upgrades; mention a pending update only when the user asks about Sidequestor itself. |
 | `SIDEQUESTOR_RETIRE_DEFAULT_DAYS` | 14 | Default age threshold for retiring stale `slack_thread` watches. Per-quest override via `retire_slack_threads_after_days` in meta.json (`false` or `0` = never). |
 
 Current spend against the ceilings:
@@ -395,3 +477,47 @@ Current spend against the ceilings:
 | Triage lock stuck | Check `logs/triage.lock.holder`. If PID is dead, the OS releases the lock automatically on next tick |
 | `LastExitStatus = 512` on launchd | Exit code 2 — a bad `.env` knob (a spend/limit value that isn't numeric) makes the orchestrator refuse to run (`gate_bad_env_knob`). Fix the value in `.env`; run `sq tick` manually to see it. (The old bash orchestrator exited 2 the same way on `.env` syntax errors under `set -eu`.) |
 | `LastExitStatus = 36608` on launchd | Exit 143 (SIGTERM). Expected if the worker watchdog killed a runaway dispatch; or if macOS slept mid-run. |
+
+### Notion polling
+
+Opt in with `notion` in `SIDEQUESTOR_CHECKER_CONNECTORS`. `notion_page` takes `page_id`,
+`notion_data_source` takes `data_source_id` or single-source `database_id`, and
+`notion_comments` takes `block_id` (page/block). The first two include nested block content
+and comments; comments-only watches ignore body changes. Database items enroll automatically.
+A 100-block page is one watch. `subpage_depth=0` stops at child-page boundaries; positive
+values (maximum 100) combine with independent `include_subpage_content` and
+`include_subpage_comments` booleans. Child databases/links are not traversed.
+
+The transport `$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/surfaces/notion-call.py` uses `NOTION_TOKEN`
+or Keychain (`NOTION_KEYCHAIN_SERVICE=sidequestor-notion`, `NOTION_KEYCHAIN_ACCOUNT=sidequestor`,
+optional `NOTION_KEYCHAIN_PATH`). Legacy `sidequestor-notion-test` remains a fallback if the
+default is absent and no service is explicitly configured. Both content/comment capabilities
+and explicit parent-page grants apply. Tokens never belong in watch entries or logs.
+
+`state/notion/collector.sqlite3` is a private durable store (directory 0700, database 0600).
+It contains fingerprint baselines, resumable BFS work, a pending inbox and a shared 20-second
+API cache. Preserve it across restarts/upgrades. `max_requests` (default 8, 1–50),
+`scan_seconds` (default 8, 3–30) and `max_entities` (default 10000, 1–100000) bound work.
+`max_pages` is retained as a request-budget alias. Visited IDs prevent cycles. Pending changes
+are coalesced by resource and bounded at 10000; acknowledge outstanding work before exceeding
+that limit. Limits/incomplete server responses hold visibly rather than pretending complete
+coverage. Rate limits share a cooldown and honor Retry-After within the workspace.
+
+The dashboard shows scan status, pending tasks, scope limits and last complete scan. Inspect
+pending changes without network requests using
+`python3 "$SIDEQUESTOR_RUNTIME_ROOT/yaas-triage/surfaces/notion-state.py" '<exact watch JSON>'`.
+The cursor is a local delivery token; never use it as a Notion timestamp. Initial baselines
+may replay the cursor's minute because Notion rounds timestamps. Snapshot fingerprints catch
+same-minute edits. A durable pending prefix may dispatch while other branches remain scanning;
+acknowledged cursors clear only that prefix, and a later edit survives an earlier worker ack.
+
+No `.lag` files are needed and no webhooks are used. Idle scans use no LLM tokens, but API
+requests and CPU still consume time. Source trash enumeration, resolved/deleted comments,
+inaccessible content and intermediate edits remain limitations. Normal production bridges
+never write Notion content. Changing scope requires supported watch retirement/recreation.
+
+Notion multi-tick progress returns clean with the same delivery cursor, so ordinary
+scanning never increments stalled-watch backoff. Descendant 400/404 reads produce
+`coverage_gap` events and partial coverage while other branches continue. Root
+failures still require repair. The worker inspector fails when state/scope is missing;
+only dashboard reads may explicitly request not_started status.

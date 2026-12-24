@@ -21,7 +21,7 @@ add-watch.py — the only way to add a watch.
 Why this exists
 ───────────────
 `watch.json` has one invariant: triage owns every existing `last_checked_ts`, and the
-worker may only APPEND. That invariant lived solely as prose in CLAUDE.md, and prose
+worker may only APPEND. That invariant lived solely as prose in AGENTS.md, and prose
 does not stop an Edit tool call. It has been violated in production (the `threads[]`
 versus `watches[]` dead drop, where appends went to a key nothing read).
 
@@ -46,11 +46,16 @@ that existing watch's `last_activity_ts` instead of appending another entry. Exi
 non-zero on a validation failure, so a malformed watch is loud rather than silently
 appended and never checked.
 
+Disabled connector watches are rejected unless --allow-dormant is passed explicitly.
+
 Retire an existing watch by persistent ID:
   add-watch.py retire <quest_id> <watch_id> '<reason>'
 
-Retirement is atomic, refuses to race an active dispatch, and appends a
-`watch_retired` event to the quest timeline. Repeating the same retirement is safe.
+Retirement is atomic and appends a `watch_retired` event to the quest timeline.
+Repeating the same retirement is safe. While a triage tick is running (always the
+case inside a dispatch), the retirement is checked and queued in the quest's
+watch-retire-queue.json instead, and the next tick applies it before checking any
+watch (`add-watch.py apply-queued <quest_id>`, tick only).
 """
 
 import fcntl
@@ -58,6 +63,7 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -67,7 +73,7 @@ def _repo_root(start):
 
     NOT counted as `parent.parent`: that is correct only while every script sits directly
     in yaas-triage/, and silently resolves to yaas-triage/ itself once a script moves into
-    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on CLAUDE.md
+    a subdirectory, producing a parallel state/ tree nothing reads. NOT keyed on AGENTS.md
     (a fresh clone has only CLAUDE.example.md) and NOT on .git (two git dirs here, none in
     fixtures). Ambient $REPO_ROOT is deliberately ignored: a stale value pointing at another
     checkout would pass any marker check and silently redirect writes. Test fixtures copy
@@ -144,6 +150,22 @@ def normalize_identity_value(value):
     return value
 
 
+def identity_value(watch, field):
+    value = watch.get(field)
+    if str(watch.get("type", "")).startswith("notion_"):
+        defaults = {"subpage_depth": 0, "include_subpage_content": False,
+                    "include_subpage_comments": False, "include_archived": True}
+        if value is None and field in defaults:
+            value = defaults[field]
+        if value and field in ("page_id", "block_id", "database_id", "data_source_id"):
+            try:
+                from uuid import UUID
+                value = str(UUID(str(value)))
+            except ValueError:
+                pass  # checker reports malformed IDs as misconfiguration
+    return normalize_identity_value(value)
+
+
 def find_watch(quest_id):
     if not quest_id or "/" in quest_id or ".." in quest_id:
         die(f"bad_quest_id:{quest_id}")
@@ -168,12 +190,21 @@ def validate(entry):
     wtype = entry.get("type")
     if wtype not in required:
         die(f"unknown_type:{wtype}:known are {', '.join(sorted(required))}")
+    problem = _tick_state()[0].schedule_timestamp_problem(wtype, entry)
+    if problem:
+        die(f"bad_next_fire_ts:{problem}")
     for field in identity[wtype]:
-        value = normalize_identity_value(entry.get(field))
+        value = identity_value(entry, field)
         if value is None:
             entry.pop(field, None)
         else:
             entry[field] = value
+    if wtype == "slack_search":
+        if isinstance(entry.get("query"), str):
+            entry["query"] = entry["query"].strip()
+        problem = _tick_state()[0].slack_search_query_problem(entry.get("query"))
+        if problem:
+            die(f"bad_query_for_slack_search:{problem}")
     if not any(all(entry.get(field) for field in alt) for alt in required[wtype]):
         if wtype == "schedule":
             die("schedule_needs_cron_and_tz_or_next_fire_ts")
@@ -270,27 +301,142 @@ def _already_retired(quest_dir, watch_id):
     return False
 
 
+RETIRE_QUEUE = "watch-retire-queue.json"
+
+
 def retire(quest_id, watch_id, reason):
-    """Retire only while the triage loop is not inspecting quest state."""
+    """Retire now when no tick is running; otherwise queue it for the next tick.
+
+    A tick holds the triage lock while it checks and dispatches, so a worker (always inside
+    a tick) and an owner's terminal during a tick could never retire directly. Queuing keeps
+    the rule that only one process changes watch state at a time: the next tick applies the
+    queue under its own lock, before it checks any watch.
+    """
     log_dir = REPO_ROOT / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     with open(log_dir / "triage.lock", "a+") as tick_lock:
         try:
             fcntl.flock(tick_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            die(f"active_dispatch:{quest_id}:retry after the tick finishes")
+            return _queue_retire(quest_id, watch_id, reason)
         try:
             return _retire_without_tick(quest_id, watch_id, reason)
         finally:
             fcntl.flock(tick_lock, fcntl.LOCK_UN)
 
 
-def _retire_without_tick(quest_id, watch_id, reason):
+def _check_retire_args(watch_id, reason):
     if not watch_id or "/" in watch_id or ".." in watch_id:
         die(f"bad_watch_id:{watch_id}")
     reason = reason.strip()
     if not reason:
         die("retire_reason_required")
+    return reason
+
+
+def _read_queue(queue_path):
+    try:
+        queued = json.loads(queue_path.read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return []
+    if not isinstance(queued, list):
+        return []
+    return [q for q in queued if isinstance(q, dict) and isinstance(q.get("watch_id"), str)]
+
+
+def _queue_retire(quest_id, watch_id, reason):
+    """Record a retirement for the next tick, after checking the watch exists now."""
+    reason = _check_retire_args(watch_id, reason)
+    path = find_watch(quest_id)
+    if path.parent.parent.name != "active":
+        # The tick only applies queues for active quests; anything else would wait forever.
+        die(f"active_dispatch:{quest_id}:retry after the tick finishes")
+    queue_path = path.with_name(RETIRE_QUEUE)
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            try:
+                watches = json.loads(path.read_text()).get("watches")
+            except Exception as exc:
+                die(f"unreadable_watch_json:{exc}")
+            if not isinstance(watches, list):
+                die("watches_is_not_a_list")
+            if not any(isinstance(w, dict) and w.get("watch_id") == watch_id for w in watches):
+                if _already_retired(path.parent, watch_id):
+                    print(f"skip:already_retired:{watch_id}")
+                    return 0
+                die(f"unknown_watch_id:{watch_id}")
+            queued = _read_queue(queue_path)
+            if not any(q["watch_id"] == watch_id for q in queued):
+                queued.append({"watch_id": watch_id, "reason": reason, "queued_at": utc_now()})
+                _write_atomic(queue_path, queued)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+    print(json.dumps({
+        "quest_id": quest_id,
+        "watch_id": watch_id,
+        "queued": True,
+        "note": "a triage tick is running; the next tick retires this watch before checking",
+    }))
+    return 0
+
+
+def apply_queued(quest_id):
+    """Apply a quest's queued retirements. Only the tick calls this, while holding the
+    triage lock, so it must not take that lock again."""
+    path = find_watch(quest_id)
+    queue_path = path.with_name(RETIRE_QUEUE)
+    if not queue_path.exists():
+        return 0
+    lock_path = path.with_name(path.name + ".lock")
+
+    def locked(fn):
+        with open(lock_path, "a+") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                return fn()
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+
+    def watch_present(watch_id):
+        try:
+            watches = json.loads(path.read_text()).get("watches")
+        except Exception:
+            return True  # unreadable: keep the request and retry next tick
+        return isinstance(watches, list) and any(
+            isinstance(w, dict) and w.get("watch_id") == watch_id for w in watches)
+
+    status, done = 0, set()
+    # The queue is read but not removed up front, so a crash part-way loses nothing: each
+    # request leaves the queue only once its watch is gone (retired now, or already gone).
+    for item in locked(lambda: _read_queue(queue_path)):
+        watch_id = item["watch_id"]
+        try:
+            # 3 = removed but the timeline event failed; the replay command is on stderr,
+            # which the tick logs, and the watch is gone, so the request is done.
+            status = status or _retire_without_tick(quest_id, watch_id, str(item.get("reason") or ""))
+        except SystemExit as exc:
+            # One bad entry must not block the rest; die() has already printed why.
+            status = status or int(exc.code or 1)
+        if not locked(lambda: watch_present(watch_id)):
+            done.add(watch_id)
+
+    def drop_done():
+        # Re-read: a request queued while this ran must survive.
+        remaining = [q for q in _read_queue(queue_path) if q["watch_id"] not in done]
+        if remaining:
+            _write_atomic(queue_path, remaining)
+        else:
+            queue_path.unlink(missing_ok=True)
+    locked(drop_done)
+    return status
+
+
+def _retire_without_tick(quest_id, watch_id, reason):
+    reason = _check_retire_args(watch_id, reason)
 
     path = find_watch(quest_id)
     quest_dir = path.parent
@@ -319,6 +465,11 @@ def _retire_without_tick(quest_id, watch_id, reason):
             _write_atomic(path, data)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
+
+    cleared = subprocess.run([sys.executable, str(Path(__file__).with_name('checker-health.py')),
+                              'ok', watch_id], capture_output=True, text=True)
+    if cleared.returncode:
+        print('warning:checker_health_cleanup_failed; next tick will retry', file=sys.stderr)
 
     _, identities = _watch_shapes()
     identity = {
@@ -362,18 +513,32 @@ def main():
             print("usage: add-watch.py retire <quest_id> <watch_id> '<reason>'", file=sys.stderr)
             return 1
         return retire(sys.argv[2], sys.argv[3], sys.argv[4])
-    if len(sys.argv) < 3:
+    if len(sys.argv) > 1 and sys.argv[1] == "apply-queued":
+        if len(sys.argv) != 3:
+            print("usage: add-watch.py apply-queued <quest_id>   (triage tick only)", file=sys.stderr)
+            return 1
+        return apply_queued(sys.argv[2])
+    args = sys.argv[1:]
+    allow_dormant = '--allow-dormant' in args
+    args = [arg for arg in args if arg != '--allow-dormant']
+    if len(args) != 2:
         print(__doc__)
         return 1
-    quest_id = sys.argv[1]
+    quest_id = args[0]
     try:
-        entry = json.loads(sys.argv[2])
+        entry = json.loads(args[1])
     except Exception as exc:
         die(f"bad_entry_json:{exc}")
     if not isinstance(entry, dict):
         die("entry_must_be_object")
 
     validate(entry)
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from tick_state import Config, BadEnvKnob, initial_watch_watermark
+    try:
+        config = Config(Path(__file__).resolve().parent.parent, repo_root=REPO_ROOT)
+    except (BadEnvKnob, ValueError) as exc:
+        die(str(exc))
     refresh_activity = entry.pop("refresh_activity", False)
     requested_at = f"{time.time():.6f}"
     path = find_watch(quest_id)
@@ -386,7 +551,7 @@ def main():
         if entry["type"] == "slack_thread" and entry.get("thread_ts"):
             entry["last_checked_ts"] = str(entry["thread_ts"])
         else:
-            entry["last_checked_ts"] = f"{time.time():.6f}"
+            entry["last_checked_ts"] = initial_watch_watermark(entry["type"], f"{time.time():.6f}")
     # Normalize to Slack's own 6-decimal precision, including a caller-supplied value.
     # A raw `time.time()` handed in here used to be stored verbatim (17 significant
     # digits), and Slack's `oldest` returns ZERO messages for anything more precise
@@ -437,7 +602,7 @@ def main():
             for w in watches:
                 if not isinstance(w, dict) or w.get("type") != entry["type"]:
                     continue
-                if all(normalize_identity_value(w.get(k)) == entry.get(k) for k in ident):
+                if all(identity_value(w, k) == identity_value(entry, k) for k in ident):
                     if refresh_activity:
                         try:
                             current = float(w.get("last_activity_ts") or 0)
@@ -450,6 +615,10 @@ def main():
                     print(f"skip:duplicate:{w.get('watch_id', '?')}")
                     return 0
 
+            try:
+                config.require_checker_enabled(entry['type'], allow_dormant=allow_dormant)
+            except BadEnvKnob as exc:
+                die(str(exc))
             entry["watch_id"] = make_watch_id(quest_id, len(watches), entry)
             existing_ids = {w.get("watch_id") for w in watches if isinstance(w, dict)}
             suffix = 0

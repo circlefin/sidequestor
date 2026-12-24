@@ -205,7 +205,7 @@ async def _save_draft(payload):
         from telethon.tl.functions.messages import SaveDraftRequest
         from telethon.tl.types import InputReplyToMessage
     except ImportError as exc:
-        raise CredentialError("Telethon is not installed; run pip install 'sidequestor[telegram]'") from exc
+        raise CredentialError("Cannot import Telethon. Use Sidequestor's Python interpreter and check the Sidequestor installation.") from exc
 
     credential_id = str(payload.get("credential_id") or "default")
     bundle = load_bundle(credential_id)
@@ -242,7 +242,7 @@ async def _send_message(payload):
         from telethon import TelegramClient
         from telethon.sessions import StringSession
     except ImportError as exc:
-        raise CredentialError("Telethon is not installed; run pip install 'sidequestor[telegram]'") from exc
+        raise CredentialError("Cannot import Telethon. Use Sidequestor's Python interpreter and check the Sidequestor installation.") from exc
 
     credential_id = str(payload.get("credential_id") or "default")
     bundle = load_bundle(credential_id)

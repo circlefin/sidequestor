@@ -43,7 +43,7 @@ configure()
 ILLEGAL = object()
 
 HTTP_ACTIONS = ("review", "revise", "edit", "cancel", "undo", "reclaim")
-WORKER_ONLY_ACTIONS = ("start", "answer", "done", "fail", "abandon", "auto_cancel")
+WORKER_ONLY_ACTIONS = ("start", "answer", "done", "fail", "abandon", "auto_cancel", "supersede")
 
 TRANSITIONS = {
     ("pending_review", "review"): {"http": True},
@@ -70,6 +70,8 @@ TRANSITIONS = {
     ("executing", "abandon"): {"http": False},
     ("reviewed", "abandon"): {"http": False},
     ("reviewed", "auto_cancel"): {"http": False},
+    ("pending_review", "supersede"): {"http": False},
+    ("needs_reply", "supersede"): {"http": False},
 }
 
 
@@ -113,6 +115,13 @@ def is_stalled(item, now) -> bool:
 
 def available_actions(item, now) -> list[str]:
     status = item.get("status")
+    if item.get("target", {}).get("action") == "sidequestor_upgrade":
+        if item.get("target", {}).get("execution_protocol") != "independent-v1":
+            return ["cancel"] if status in ("pending_review", "needs_reply", "reviewed") else []
+        if is_stalled(item, now):
+            return ["reclaim"]
+        return {"pending_review": ["review", "cancel"], "needs_reply": ["review", "cancel"],
+                "reviewed": ["cancel", "undo"], "cancelled": ["undo"]}.get(status, [])
     actions = []
     for action in HTTP_ACTIONS:
         meta = TRANSITIONS.get((status, action))
@@ -124,9 +133,33 @@ def available_actions(item, now) -> list[str]:
     return actions
 
 
-def apply_transition(item, action, payload, now):
+def owns_draft(item, actor):
+    quest = item.get("quest_id")
+    origin = item.get("source") if quest == "quest-inbox" else quest
+    return bool(origin and origin != "unlinked" and actor.get("kind") == "worker"
+                and actor.get("target") == origin)
+
+
+def cancellation(now_iso, actor, reason=""):
+    updates = {"status": "cancelled", "cancelled_at": now_iso, "cancelled_by": dict(actor)}
+    if reason:
+        updates["cancel_reason"] = reason[:1000]
+    return updates
+
+
+def apply_transition(item, action, payload, now, *, actor=None):
+    # The caller supplies attribution independently of the untrusted request body.
+    actor = actor or {"kind": "cli"}
     payload = payload or {}
     status = item.get("status")
+    if item.get("target", {}).get("action") == "sidequestor_upgrade":
+        if action in ("review", "start") and item.get("target", {}).get("execution_protocol") != "independent-v1":
+            return ILLEGAL
+        if action in ("revise", "edit"):
+            return ILLEGAL
+        if action == "review" and (payload.get("review_note") or
+                                   ("message_text" in payload and payload["message_text"] != item.get("message_text"))):
+            raise InvalidPayload("Upgrade approval executes the fixed upgrade lifecycle; dismiss it and use a terminal for custom instructions")
     meta = TRANSITIONS.get((status, action))
     if not meta:
         return ILLEGAL
@@ -175,7 +208,23 @@ def apply_transition(item, action, payload, now):
         return updates
 
     if action == "cancel":
-        return {"status": "cancelled", "cancelled_at": now_iso}
+        if actor.get("kind") == "dashboard":
+            return cancellation(now_iso, actor)
+        # Only the owning dispatch can retire an untouched pending draft.
+        if not owns_draft(item, actor) or status != "pending_review":
+            return ILLEGAL
+        target = item.get("target") or {}
+        if (item.get("action_type") not in ("slack_message", "remote_request", "file_edit")
+                or target.get("system_key")
+                or target.get("action") in ("quest_setup", "health_repair", "sidequestor_upgrade")
+                or any(item.get(k) for k in ("worker_retirement_protected", "review_history",
+                                             "human_edited", "review_note", "reviewed_at",
+                                             "needs_reconcile", "processing_error", "executing_at"))):
+            return ILLEGAL
+        reason = str(payload.get("reason") or "").strip()
+        if not reason:
+            raise InvalidPayload("error:reason_required")
+        return cancellation(now_iso, actor, reason)
 
     if action == "edit":
         new_text = str(payload.get("message_text") or "").strip()
@@ -186,8 +235,12 @@ def apply_transition(item, action, payload, now):
     if action == "undo":
         return _clear_processing_error({
             "status": "pending_review",
+            "worker_retirement_protected": True,
             "reviewed_at": None,
             "cancelled_at": None,
+            "cancelled_by": None,
+            "cancel_reason": None,
+            "superseded_by": None,
             "review_note": None,
             "asked_at": None,
         })
@@ -272,17 +325,16 @@ def apply_transition(item, action, payload, now):
         reason = str(payload.get("reason") or "").strip()
         if not reason:
             raise InvalidPayload("error:reason_required")
-        return {
-            "status": "cancelled",
-            "cancelled_at": now_iso,
-            "cancel_reason": reason[:1000],
-        }
+        return cancellation(now_iso, actor, reason)
+
+    if action == "supersede":
+        replacement = str(payload.get("superseded_by") or "").strip()
+        if not replacement:
+            raise InvalidPayload("error:superseded_by_required")
+        return {**cancellation(now_iso, actor, f"Superseded by {replacement}"),
+                "superseded_by": replacement}
 
     if action == "auto_cancel":
-        return {
-            "status": "cancelled",
-            "cancelled_at": now_iso,
-            "cancel_reason": str(payload.get("reason") or "")[:1000],
-        }
+        return cancellation(now_iso, {"kind": "system"}, str(payload.get("reason") or ""))
 
     return ILLEGAL

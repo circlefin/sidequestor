@@ -68,9 +68,11 @@ class Transient(Exception):
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import read_pacing
 import result
 
 def gws_run(*args, timeout=20):
+    read_pacing.before_read("GMAIL", Transient)
     label = f"gws {' '.join(args[:3])}"
     try:
         r = subprocess.run([GWS] + list(args), capture_output=True, text=True,

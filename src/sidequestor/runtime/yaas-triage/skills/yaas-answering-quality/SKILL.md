@@ -5,7 +5,7 @@ description: Quality rules for deciding whether to speak and composing replies i
 
 # Answering Quality Rules
 
-Applies whenever the bot composes a reply in any Slack channel (a team Q&A channel, reaction-workflow `process` threads or `draft` actions, any public or private channel Q&A) **and to partner-facing quest replies** — the composition rules below (especially #6-#8) are what make a reply read as the operator rather than as a machine. Voice/register defaults live in your optional workspace instruction file (`CLAUDE.md` under the Claude backend, `AGENTS.md` otherwise), which is user-owned and may be absent; this skill owns answer quality.
+Applies whenever the bot composes a reply in any Slack channel (a team Q&A channel, reaction-workflow `process` threads or `draft` actions, any public or private channel Q&A) **and to partner-facing quest replies** — the composition rules below (especially #6-#8) are what make a reply read as the operator rather than as a machine. Voice/register defaults live in your optional workspace instruction file (`AGENTS.md` for every backend, including Claude), which is user-owned and may be absent; this skill owns answer quality.
 
 ## Turn-taking comes before answering
 
@@ -24,6 +24,23 @@ agent to contribute something useful.
 
 Judge the conversation, not the notification. `allow_send: true` permits a warranted send; it does
 not make every watched reply warrant one.
+
+## Before asking a follow-up
+
+A turn to answer does not imply a need to ask. Apply this check before drafting, revising
+or sending a question, including when a reviewed draft may have gone stale.
+
+- Identify the decision blocked now. Check available sources first. If a qualified answer
+  lets work proceed safely, give it and leave nonessential details open.
+- Consider what this person has already answered and how much effort the request takes.
+  Resolve dependencies first, then group essential questions for the right person.
+  Default to one substantive follow-up per topic. Ask again only for a material change,
+  an immediate blocker or explicit operator direction.
+- Answer requests for clarification directly. Skip unrelated asks, explanations of familiar
+  terms and reconfirmation of settled facts unless new evidence calls them into question.
+- If someone hands a question to a colleague, wait for that colleague. If details depend on
+  a future milestone, defer them until then. If someone requests a human, stop automated
+  replies in the conversation and flag the handoff privately to the operator.
 
 ## 0. Know the room before you answer
 
@@ -55,7 +72,7 @@ For questions about internal tools (n8n, Claude Code setup, Slack integrations, 
 
 Each run, check threads where the bot previously posted an answer (tracked in `state/claude_intensifies_replied.json` and `state/writing_hand_replied.json`, last 48 hours):
 
-- If someone replied to your answer with a follow-up question or more use-case details, respond. Don't leave them hanging.
+- Answer direct follow-up questions. Additional details alone warrant a reply only if they change the guidance or require action.
 - If a domain expert corrected your answer in the same thread, do NOT argue or re-explain. Acknowledge the correction gracefully: *"Good catch — [expert]'s answer is the right one here."*
 - This check only needs to cover the last 48 hours. Don't re-scan indefinitely.
 
@@ -71,11 +88,12 @@ Each run, check threads where the bot previously posted an answer (tracked in `s
 - **When you do answer a vague question, state your interpretation up front and scope the answer to it.** One brief line, e.g. *"Assuming you're asking about X in the context of Y: ..."*, then qualify the answer accordingly. This limits the damage if the interpretation turns out wrong, and lets the asker correct you cheaply.
 - Keep the caveat short. The goal is a damage-limiting qualifier, not a paragraph of hedging (rule #4 still governs confidence on the substance).
 
-## 6. Close by passing the ball back
+## 6. Close when the answer is useful
 
-End with a specific next step for the other person, not a generic open offer. A concrete question ("could you confirm the `Content-Type` header on that request?", "which customer ID is this?") moves the thread forward; "point me at the partner and I'll confirm" / "happy to help scope" is passive filler that puts nothing back on them. If there genuinely is no next step, a short close is fine — don't manufacture an offer.
-
-**Passing the ball back is a question, never an instruction.** Asking someone to confirm a fact, name an owner, or paste a payload costs them a minute and is fair game. Asking them to scope a feature, run an investigation, build something, or hold off on work they had planned is assigning work, which rule #10 forbids. If the honest next step is real effort by someone else, do not close with it: say what you would need and ask whether that is something they own and would be willing to pick up.
+A complete reply can end with the answer. Skip generic offers and routine closing questions.
+If the follow-up check above identifies a blocker, ask the smallest question that resolves it.
+For example, ask for the missing request ID only if you need it to investigate the failure.
+Leave work assignments to the operator (rule #10).
 
 ## 7. Catch the adjacent thing
 
@@ -103,9 +121,9 @@ without either of them agreeing to it.
   or the person already volunteered for exactly that work earlier in the same thread. Nothing else
   counts: not a prior similar thread, not their job title, not the fact that they answered your
   last question.
-- **Ask instead.** "Is this something your team owns?", "would you be able to take a look?",
+- **For a necessary follow-up, ask permission.** "Is this something your team owns?", "would you be able to take a look?",
   "roughly what would this involve?" carry the same information and leave the choice with them.
-- **When the owner is unclear, say so and ask.** "I'm not sure who owns this, who should I be
+- **Ask about ownership only if it blocks the next decision.** "I'm not sure who owns this, who should I be
   talking to?" is a better message than picking the most plausible person and handing them work.
   Naming the wrong owner and assigning to them is two mistakes, not one.
 - **Where real effort is unavoidable**, describe the need and the impact, then surface it under

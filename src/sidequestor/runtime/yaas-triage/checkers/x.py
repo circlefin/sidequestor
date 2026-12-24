@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import read_pacing
 import result
 
 
@@ -42,6 +43,11 @@ def _epoch(value):
 
 
 def _call(path, params, auth_spec, timeout=20):
+    start = time.monotonic()
+    read_pacing.before_read("X", Transient, max_wait=max(0, timeout - 0.1))
+    timeout -= time.monotonic() - start
+    if timeout <= 0:
+        raise BudgetExceeded("X read pacing exhausted the checker wall-time budget")
     try:
         proc = subprocess.run(
             [sys.executable, SURFACE, "GET", path,

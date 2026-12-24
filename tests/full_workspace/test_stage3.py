@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import os
 import signal
 import subprocess
@@ -163,8 +164,14 @@ class Stage3FullWorkspaceTest(unittest.TestCase):
         self.assertEqual(bounded.stderr.count("Triage starting."), 2, bounded.stderr)
         self.assertTrue((self.workspace / "state" / "triage" / "last-run.json").exists())
 
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        except PermissionError:
+            self.skipTest("sandbox does not permit localhost socket binding")
         process = subprocess.Popen(
-            [str(YAAS), "--workspace", str(self.workspace), "dashboard", "serve", "0"],
+            [str(YAAS), "--workspace", str(self.workspace), "dashboard", "serve", str(port)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
         )
         try:
@@ -204,7 +211,7 @@ class Stage3FullWorkspaceTest(unittest.TestCase):
     def test_isolated_tick_dispatches_to_fake_worker(self) -> None:
         quest = self._due_quest()
         result = self.invoke("tick", "--isolated", "--fake-worker")
-        self.assertIn("DISPATCH DONE", result.stderr)
+        self.assertEqual(result.stderr.count("ACK SUMMARY [quest-stage3-dispatch]"), 1)
 
         called = json.loads((self.workspace / "state" / "fake-worker-called.json").read_text())
         self.assertEqual(called["target"], "quest-stage3-dispatch")
